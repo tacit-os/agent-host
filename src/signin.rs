@@ -10,7 +10,7 @@
 //!   opencode     a short-lived `opencode serve` on 127.0.0.1 behind a random password:
 //!                POST /provider/{id}/oauth/authorize, then …/oauth/callback. The host opens the URL.
 //!                opencode 2: POST /api/integration/{id}/connect/oauth, then its attempt's status until
-//!                complete (a pasted code first goes to …/complete; a refused one starts a new attempt).
+//!                complete (a pasted code first goes to …/complete).
 //!
 //! One sign-in runs at a time: a second one gets Busy naming the agent that holds the first. Codex,
 //! pi and opencode all take 127.0.0.1:1455 for a ChatGPT sign-in in the browser, so that one also
@@ -67,7 +67,7 @@ pub struct LoginSpec {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
-    Waiting { url: String, opened: bool, code_url: String },  // opened: the CLI or the host opened the browser; code_url: the page that shows a code, when url does not ("" none)
+    Waiting { url: String, opened: bool },  // opened: the CLI or the host opened the browser
     Code { url: String, message: Option<String> },  // url: the page that shows the code ("" none); message: the last one was refused
     Device { url: String, user_code: String },
     Busy { holder: String },                // holder: the agent signing in or holding 1455; "" another program
@@ -80,13 +80,7 @@ impl Step {
     /// The `signin` push's fields (plan §3.2), without account and provider.
     pub fn to_json(&self) -> Value {
         match self {
-            Step::Waiting { url, opened, code_url } => {
-                let mut v = json!({"step": "waiting", "url": url, "opened": opened});
-                if !code_url.is_empty() {
-                    v["codeUrl"] = json!(code_url);
-                }
-                v
-            }
+            Step::Waiting { url, opened } => json!({"step": "waiting", "url": url, "opened": opened}),
             Step::Code { url, message } => {
                 let mut v = json!({"step": "code"});
                 if !url.is_empty() {
@@ -127,13 +121,7 @@ impl Login {
     }
 
     pub fn cancel(&self) {
-        // one that has ended has its last step (accounts.rs drops it then): the check below runs the CLI
-        if *self.run.ended.lock().unwrap() {
-            return;
-        }
-        // a sign-in the CLI already saved is done, not cancelled (Try again would start a second one)
-        let saved = self.run.settled.lock().unwrap().as_ref().and_then(|f| f());
-        self.run.end(saved.unwrap_or(Step::Cancelled));
+        self.run.end(Step::Cancelled);
     }
 
     /// The sign-in's process (claude, the pi helper, codex app-server, opencode serve) while it runs.
@@ -184,7 +172,7 @@ fn start_in(spec: LoginSpec, on: Box<dyn Fn(Step) + Send>, timeout: Duration, sh
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let run = Arc::new(Run { agent: spec.agent.clone(), id: NEXT.fetch_add(1, Ordering::Relaxed), ended: Mutex::new(false),
                              tx: Mutex::new(Some(tx)), procs: Mutex::new(Vec::new()), input: Mutex::new(Input::None),
-                             url: Mutex::new(String::new()), settled: Mutex::new(None) });
+                             url: Mutex::new(String::new()) });
     let busy = {
         let mut a = ACTIVE.lock().unwrap();
         let holder = match &*a {
@@ -245,16 +233,15 @@ struct Run {
     tx: Mutex<Option<Sender<Step>>>,  // to the thread that calls `on`
     procs: Mutex<Vec<Arc<Proc>>>,
     input: Mutex<Input>,
-    url: Mutex<String>,  // the page that shows the code: the last Waiting's address, or Claude Code's printed one
-    settled: Mutex<Option<Box<dyn Fn() -> Option<Step> + Send>>>,  // Claude: Done if the CLI has already saved the sign-in
+    url: Mutex<String>,  // the last Waiting's address
 }
 
 impl Run {
     fn step(&self, s: Step) {
         let ended = self.ended.lock().unwrap();
         if !*ended {
-            if let Step::Waiting { url, code_url, .. } = &s {
-                *self.url.lock().unwrap() = if code_url.is_empty() { url.clone() } else { code_url.clone() };
+            if let Step::Waiting { url, .. } = &s {
+                *self.url.lock().unwrap() = url.clone();
             }
             if let Some(tx) = &*self.tx.lock().unwrap() {
                 let _ = tx.send(s);
@@ -617,13 +604,11 @@ fn claude_login(run: &Arc<Run>, spec: &LoginSpec, share: &Path) -> Result<(), St
         if url_next || text.contains("If the browser didn't open, visit:") {
             let after = if url_next { line.as_str() } else { line.split_once("visit:").map_or("", |x| x.1) };
             match url_in(after) {
-                Some(manual) => {
+                Some(url) => {
                     url_next = false;
-                    let url = browser_url(&capture_read).unwrap_or_else(|| manual.clone());
+                    let url = browser_url(&capture_read).unwrap_or(url);
                     let opened = open(&spec_open, &url);
-                    // the automatic address is opened, but its page goes back to the CLI's localhost listener and
-                    // shows no code: a code to paste comes from the printed page, which the step and Code steps point at
-                    r.step(Step::Waiting { url, opened, code_url: manual });
+                    r.step(Step::Waiting { url, opened });
                 }
                 None => url_next = !url_next,
             }
@@ -641,46 +626,7 @@ fn claude_login(run: &Arc<Run>, spec: &LoginSpec, share: &Path) -> Result<(), St
             e2.lock().unwrap().push(l.trim().to_string());
         }
     });
-    // The CLI saves the sign-in to .credentials.json, but on the automatic route it may not print "Login successful"
-    // or exit (Abdul, 2026-10-27: saved at 19:54:33, never reported). So the saved sign-in is watched for as well.
-    let before = creds_stamp(spec.home.as_deref());
-    let settle: Arc<dyn Fn() -> Option<Step> + Send + Sync> = {
-        let (home, env) = (spec.home.clone(), spec.env.clone());
-        Arc::new(move || {
-            if creds_stamp(home.as_deref()) == before {
-                return None;
-            }
-            let w = claude_status(home.as_deref(), &env).ok().filter(|w| w.state == "ready")?;
-            Some(Step::Done { email: w.email, plan: w.plan })
-        })
-    };
-    let s2 = settle.clone();
-    *run.settled.lock().unwrap() = Some(Box::new(move || s2()));
-    let (r, s3, home) = (run.clone(), settle.clone(), spec.home.clone());
-    thread::spawn(move || {
-        let mut seen = before;
-        while !*r.ended.lock().unwrap() {
-            thread::sleep(Duration::from_millis(200));
-            let now = creds_stamp(home.as_deref());
-            if now == seen {
-                continue;
-            }
-            seen = now;
-            // let the CLI finish by itself first
-            let until = Instant::now() + Duration::from_secs(3);
-            while Instant::now() < until && !*r.ended.lock().unwrap() {
-                thread::sleep(Duration::from_millis(100));
-            }
-            if *r.ended.lock().unwrap() {
-                return;
-            }
-            if let Some(done) = s3() {
-                r.end(done);
-            }
-        }
-    });
-    let (spec_home, spec_env) = (spec.home.clone(), spec.env.clone());
-    let (r, capture_end) = (run.clone(), capture);
+    let (r, spec_home, spec_env, capture_end) = (run.clone(), spec.home.clone(), spec.env.clone(), capture);
     thread::spawn(move || {
         let st = proc.wait();
         drained(&orx);
@@ -688,9 +634,9 @@ fn claude_login(run: &Arc<Run>, spec: &LoginSpec, share: &Path) -> Result<(), St
         let _ = fs::remove_file(&capture_end);
         match st {
             None => {}
-            Some(s) if s.success() && (*ok.lock().unwrap() || settle().is_some()) => {
-                let w = claude_status(spec_home.as_deref(), &spec_env).ok();
-                r.end(Step::Done { email: w.as_ref().and_then(|w| w.email.clone()), plan: w.and_then(|w| w.plan) });
+            Some(s) if s.success() && *ok.lock().unwrap() => {
+                let who = claude_status(spec_home.as_deref(), &spec_env).ok();
+                r.end(Step::Done { email: who.as_ref().and_then(|w| w.email.clone()), plan: who.and_then(|w| w.plan) });
             }
             Some(s) => {
                 let errs = errs.lock().unwrap();
@@ -702,12 +648,6 @@ fn claude_login(run: &Arc<Run>, spec: &LoginSpec, share: &Path) -> Result<(), St
         }
     });
     Ok(())
-}
-
-// The saved sign-in's size and time; changes when the CLI saves a new one.
-fn creds_stamp(home: Option<&Path>) -> Option<(std::time::SystemTime, u64)> {
-    let dir = home.map(Path::to_path_buf).unwrap_or_else(|| crate::home().join(".claude"));
-    fs::metadata(dir.join(".credentials.json")).ok().and_then(|m| Some((m.modified().ok()?, m.len())))
 }
 
 fn claude_status(home: Option<&Path>, env: &[(String, String)]) -> Result<Status, String> {
@@ -808,7 +748,7 @@ fn codex_login(run: &Arc<Run>, spec: &LoginSpec) -> Result<(), String> {
             } else {
                 let url = s["authUrl"].as_str().ok_or("codex sent no sign-in address")?;
                 let opened = open(&spec, url);
-                r.step(Step::Waiting { url: url.into(), opened, code_url: String::new() });
+                r.step(Step::Waiting { url: url.into(), opened });
             }
             let notes = srv.notes.lock().unwrap();
             let done = loop {
@@ -889,7 +829,7 @@ fn pi_login(run: &Arc<Run>, spec: &LoginSpec, share: &Path) -> Result<(), String
             Some("auth_url") => {
                 if let Some(url) = v["url"].as_str() {
                     let opened = open(&spec2, url);
-                    r.step(Step::Waiting { url: url.into(), opened, code_url: String::new() });
+                    r.step(Step::Waiting { url: url.into(), opened });
                 }
             }
             Some("device_code") => {
@@ -1044,6 +984,7 @@ fn opencode_login(run: &Arc<Run>, spec: &LoginSpec) -> Result<(), String> {
     let password = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret);
     let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("opencode:{password}")));
     let mut cmd = spec_command(spec, "opencode");
+    let v2 = crate::opencode_v2::major(&cmd) >= 2;
     cmd.args(["serve", "--hostname", "127.0.0.1", "--port", &port.to_string()])
         .env("OPENCODE_SERVER_PASSWORD", &password).current_dir(crate::home())
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
@@ -1060,9 +1001,6 @@ fn opencode_login(run: &Arc<Run>, spec: &LoginSpec) -> Result<(), String> {
     let (r, device, spec) = (run.clone(), spec.method == "device", spec.clone());
     thread::spawn(move || {
         let go = || -> Result<Step, String> {
-            // here, not in start: accounts.rs holds its lock across that, and a --version not read before (the first
-            // sign-in, or one after an update) runs the program, up to 15 s
-            let v2 = crate::opencode_v2::major(&spec_command(&spec, "opencode")) >= 2;
             ready.recv_timeout(Duration::from_secs(30)).map_err(|_| "opencode serve did not start".to_string())?;
             if v2 {
                 return opencode2_login(&r, &spec, port, &auth, &provider, device, code_tx, codes);
@@ -1077,35 +1015,28 @@ fn opencode_login(run: &Arc<Run>, spec: &LoginSpec) -> Result<(), String> {
                 Some(code) if !by_code => r.step(Step::Device { url, user_code: code }),
                 _ => {
                     let opened = !url.is_empty() && open(&spec, &url);
-                    r.step(Step::Waiting { url, opened, code_url: String::new() });
+                    r.step(Step::Waiting { url, opened });
                 }
             }
-            if !by_code {
-                return match http(port, &auth, "POST", &format!("{base}/callback"), Some(&json!({"method": idx})), None)? {
-                    Value::Bool(true) => Ok(Step::Done { email: None, plan: None }),
-                    _ => Err("opencode did not accept the sign-in".into()),
-                };
-            }
-            {
-                let ended = r.ended.lock().unwrap();
-                if *ended {
-                    return Err("This sign-in has ended".into());
+            let body = if by_code {
+                {
+                    let ended = r.ended.lock().unwrap();
+                    if *ended {
+                        return Err("This sign-in has ended".into());
+                    }
+                    *r.input.lock().unwrap() = Input::Codes(code_tx);
                 }
-                *r.input.lock().unwrap() = Input::Codes(code_tx);
-            }
-            r.ask_code(None);
-            // A refused code (false, or opencode's 400) is asked for again, as Claude's is: opencode keeps the sign-in
-            // it is waiting on until one goes through. A lost connection to opencode (http's "opencode: …") ends it.
-            loop {
+                r.ask_code(None);
                 let code = codes.recv().map_err(|_| "This sign-in has ended".to_string())?;
-                match http(port, &auth, "POST", &format!("{base}/callback"), Some(&json!({"method": idx, "code": code})), None) {
-                    Ok(Value::Bool(true)) => break,
-                    Err(e) if e.starts_with("opencode: ") => return Err(e),
-                    _ => r.ask_code(Some("opencode did not accept the code".into())),
-                }
+                *r.input.lock().unwrap() = Input::None;
+                json!({"method": idx, "code": code})
+            } else {
+                json!({"method": idx})
+            };
+            match http(port, &auth, "POST", &format!("{base}/callback"), Some(&body), None)? {
+                Value::Bool(true) => Ok(Step::Done { email: None, plan: None }),
+                _ => Err("opencode did not accept the sign-in".into()),
             }
-            *r.input.lock().unwrap() = Input::None;
-            Ok(Step::Done { email: None, plan: None })
         };
         let step = go().unwrap_or_else(Step::Failed);
         r.end(step);
@@ -1145,22 +1076,17 @@ fn opencode2_login(r: &Arc<Run>, spec: &LoginSpec, port: u16, auth: &str, provid
         body["answer"] = answer;
     }
     let base = format!("/api/integration/{id}/connect/oauth");
-    // an attempt, its page opened (or its device code shown): its id, and whether a pasted code finishes it
-    let connect = || -> Result<(String, bool), String> {
-        let a = http(port, auth, "POST", &base, Some(&body), Some(Duration::from_secs(60)))?["data"].take();
-        let attempt = a["attemptID"].as_str().ok_or("opencode started no sign-in")?.to_string();
-        let url = a["url"].as_str().unwrap_or("").to_string();
-        let by_code = a["mode"] == "code";
-        match a["instructions"].as_str().and_then(code_in) {
-            Some(code) if !by_code => r.step(Step::Device { url, user_code: code }),
-            _ => {
-                let opened = !url.is_empty() && open(spec, &url);
-                r.step(Step::Waiting { url, opened, code_url: String::new() });
-            }
+    let a = http(port, auth, "POST", &base, Some(&body), Some(Duration::from_secs(60)))?["data"].take();
+    let attempt = a["attemptID"].as_str().ok_or("opencode started no sign-in")?.to_string();
+    let url = a["url"].as_str().unwrap_or("").to_string();
+    let by_code = a["mode"] == "code";
+    match a["instructions"].as_str().and_then(code_in) {
+        Some(code) if !by_code => r.step(Step::Device { url, user_code: code }),
+        _ => {
+            let opened = !url.is_empty() && open(spec, &url);
+            r.step(Step::Waiting { url, opened });
         }
-        Ok((attempt, by_code))
-    };
-    let (mut attempt, by_code) = connect()?;
+    }
     if by_code {
         {
             let ended = r.ended.lock().unwrap();
@@ -1170,20 +1096,9 @@ fn opencode2_login(r: &Arc<Run>, spec: &LoginSpec, port: u16, auth: &str, provid
             *r.input.lock().unwrap() = Input::Codes(code_tx);
         }
         r.ask_code(None);
-        // A refused code fails its attempt for good (2 marks it failed, and takes no other code for it), so a new attempt
-        // starts, with its own page, and its code is asked for. A lost connection to opencode (http's "opencode: …") ends it.
-        loop {
-            let code = codes.recv().map_err(|_| "This sign-in has ended".to_string())?;
-            match http(port, auth, "POST", &format!("{base}/{attempt}/complete"), Some(&json!({"code": code})), Some(Duration::from_secs(60))) {
-                Ok(_) => break,
-                Err(e) if e.starts_with("opencode: ") => return Err(e),
-                Err(_) => {
-                    attempt = connect()?.0;
-                    r.ask_code(Some("That code didn't work. Here's a new page to sign in again.".into()));
-                }
-            }
-        }
+        let code = codes.recv().map_err(|_| "This sign-in has ended".to_string())?;
         *r.input.lock().unwrap() = Input::None;
+        http(port, auth, "POST", &format!("{base}/{attempt}/complete"), Some(&json!({"code": code})), Some(Duration::from_secs(60)))?;
     }
     // the browser or the device page finishes it; the server's end (a cancel, the timeout) ends this too
     loop {
@@ -1391,11 +1306,9 @@ fn key_shaped(w: &str) -> bool {
         || (w.len() >= 24 && w.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) && w.chars().any(|c| c.is_ascii_digit()))
 }
 
-// Error text from a CLI with key-shaped words masked, to their last 4 characters (not bytes: a key the CLI masked
-// itself, "sk-ant-…ab", has a 3-byte one there, and slicing inside it panicked the thread that would end the sign-in).
+// Error text from a CLI with key-shaped words masked.
 fn redact(s: &str) -> String {
-    let tail = |w: &str| w.char_indices().rev().nth(3).map_or(0, |(i, _)| i);
-    s.split(' ').map(|w| if key_shaped(w) { format!("••••{}", &w[tail(w)..]) } else { w.to_string() })
+    s.split(' ').map(|w| if key_shaped(w) { format!("••••{}", &w[w.len().saturating_sub(4)..]) } else { w.to_string() })
         .collect::<Vec<_>>().join(" ")
 }
 
@@ -1518,7 +1431,6 @@ mod tests {
         assert_eq!(code_in("Open https://x.ai/device on any device and enter code: AB12-CD34."), Some("AB12-CD34".into()));
         assert_eq!(code_in("Complete authorization in your browser."), None);
         assert_eq!(redact("refused sk-ant-api03-abcdefghijklmnop key"), "refused ••••mnop key");
-        assert_eq!(redact("refused sk-ant-…ab and sk-é"), "refused ••••-…ab and ••••sk-é");
         assert_eq!(agent_of(b"node\0/usr/bin/pi\0--mode\0rpc"), "pi");
         assert_eq!(agent_of(b"node\0/x/pi-login.mjs\0login\0openai-codex"), "pi");
         assert_eq!(agent_of(b"/usr/lib/node_modules/@openai/codex/vendor/codex\0app-server"), "codex");
@@ -1532,9 +1444,7 @@ mod tests {
 
     #[test]
     fn steps_as_json() {
-        assert_eq!(Step::Waiting { url: "u".into(), opened: true, code_url: String::new() }.to_json(), json!({"step": "waiting", "url": "u", "opened": true}));
-        assert_eq!(Step::Waiting { url: "u".into(), opened: true, code_url: "c".into() }.to_json(),
-                   json!({"step": "waiting", "url": "u", "opened": true, "codeUrl": "c"}));
+        assert_eq!(Step::Waiting { url: "u".into(), opened: true }.to_json(), json!({"step": "waiting", "url": "u", "opened": true}));
         assert_eq!(Step::Code { url: String::new(), message: None }.to_json(), json!({"step": "code"}));
         assert_eq!(Step::Code { url: "u".into(), message: Some("m".into()) }.to_json(), json!({"step": "code", "url": "u", "message": "m"}));
         assert_eq!(Step::Device { url: "u".into(), user_code: "C".into() }.to_json(), json!({"step": "device", "url": "u", "userCode": "C"}));
@@ -1565,7 +1475,7 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         let (login, rx) = begin(spec("claude", "browser", None, Some(&home), &out, "ok"), &out);
         assert!(login.pid().is_some());
-        assert_eq!(rest(&rx), [Step::Waiting { url: CLAUDE_AUTO_URL.into(), opened: true, code_url: CLAUDE_URL.into() }, done(Some("someone@example.com"), Some("max"))],
+        assert_eq!(rest(&rx), [Step::Waiting { url: CLAUDE_AUTO_URL.into(), opened: true }, done(Some("someone@example.com"), Some("max"))],
                    "the standing paste prompt is no step");
         assert_eq!(fs::read_to_string(out.join("claude.args")).unwrap(), "auth\nlogin\n--claudeai\n");
         assert!(fs::read_to_string(out.join("claude.env")).unwrap().lines().any(|l| l == "CLAUDE_CONFIG_DIR"));
@@ -1580,7 +1490,7 @@ mod tests {
         let _s = serial();
         let out = scratch("claude-manual");
         let (login, rx) = begin(spec("claude", "browser", None, None, &out, "nobrowser"), &out);
-        assert_eq!(rest(&rx), [Step::Waiting { url: CLAUDE_URL.into(), opened: true, code_url: CLAUDE_URL.into() }, done(Some("someone@example.com"), Some("max"))]);
+        assert_eq!(rest(&rx), [Step::Waiting { url: CLAUDE_URL.into(), opened: true }, done(Some("someone@example.com"), Some("max"))]);
         assert_eq!(opened(&out), [CLAUDE_URL], "no automatic address: the printed manual page is opened");
         assert_eq!(login.pid(), None);
     }
@@ -1590,88 +1500,17 @@ mod tests {
         let _s = serial();
         let out = scratch("claude-code");
         let (login, rx) = begin(spec("claude", "console", None, None, &out, "code"), &out);
-        // "I have a code" before any is refused: the step names the printed page too, the one that shows a code
-        assert_eq!(next(&rx).to_json(), json!({"step": "waiting", "url": CLAUDE_AUTO_URL, "opened": true, "codeUrl": CLAUDE_URL}));
+        assert_eq!(next(&rx), Step::Waiting { url: CLAUDE_AUTO_URL.into(), opened: true });
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "the standing paste prompt is no step");
         assert_eq!(active(), Some(("claude".into(), "test-claude".into())));
         assert!(login.code("").is_err());
         login.code("not-a-code").unwrap();
-        // the page a code to paste comes from is the printed one, not the automatic one opened
-        assert_eq!(next(&rx), Step::Code { url: CLAUDE_URL.into(), message: Some("Invalid code. Please make sure the full code was copied.".into()) });
+        assert_eq!(next(&rx), Step::Code { url: CLAUDE_AUTO_URL.into(), message: Some("Invalid code. Please make sure the full code was copied.".into()) });
         login.code("abc#def").unwrap();
         assert_eq!(rest(&rx), [done(Some("someone@example.com"), Some("max"))]);
         assert_eq!(fs::read_to_string(out.join("claude.args")).unwrap(), "auth\nlogin\n--console\n");
         assert!(!fs::read_to_string(out.join("claude.env")).unwrap().lines().any(|l| l == "CLAUDE_CONFIG_DIR"), "Personal is the agent's own folder");
         assert_eq!(login.code("abc#def"), Err("This sign-in has ended".into()));
-    }
-
-    #[test]
-    fn claude_automatic_route_is_done_when_the_sign_in_is_saved() {
-        let _s = serial();
-        let out = scratch("claude-auto");
-        let home = out.join("acct");
-        fs::create_dir_all(&home).unwrap();
-        let (login, rx) = begin(spec("claude", "browser", None, Some(&home), &out, "auto"), &out);
-        assert_eq!(next(&rx), Step::Waiting { url: CLAUDE_AUTO_URL.into(), opened: true, code_url: CLAUDE_URL.into() });
-        let pid = pid_in(&out, "claude.pid");
-        assert_eq!(rest(&rx), [done(Some("someone@example.com"), Some("max"))], "the CLI printed nothing and never exited");
-        assert!(gone(pid), "the CLI is stopped");
-        assert_eq!(active(), None);
-        drop(login);
-    }
-
-    #[test]
-    fn claude_exit_0_after_a_saved_sign_in_is_done_without_the_line() {
-        let _s = serial();
-        let out = scratch("claude-silent");
-        let home = out.join("acct");
-        fs::create_dir_all(&home).unwrap();
-        let (_login, rx) = begin(spec("claude", "browser", None, Some(&home), &out, "silent"), &out);
-        assert_eq!(rest(&rx).last(), Some(&done(Some("someone@example.com"), Some("max"))));
-    }
-
-    #[test]
-    fn claude_exit_0_with_nothing_saved_is_not_done() {
-        let _s = serial();
-        let out = scratch("claude-nothing");
-        let home = out.join("acct");
-        fs::create_dir_all(&home).unwrap();
-        let (_login, rx) = begin(spec("claude", "browser", None, Some(&home), &out, "exit0"), &out);
-        assert!(matches!(rest(&rx).last(), Some(Step::Failed(_))));
-    }
-
-    #[test]
-    fn claude_cancel_after_the_sign_in_was_saved_is_done() {
-        let _s = serial();
-        let out = scratch("claude-cancel-saved");
-        let home = out.join("acct");
-        fs::create_dir_all(&home).unwrap();
-        let (login, rx) = begin(spec("claude", "browser", None, Some(&home), &out, "auto"), &out);
-        assert!(matches!(next(&rx), Step::Waiting { .. }));
-        let until = Instant::now() + Duration::from_secs(5);
-        while !home.join(".credentials.json").exists() && Instant::now() < until {
-            thread::sleep(Duration::from_millis(20));
-        }
-        login.cancel();
-        assert_eq!(rest(&rx), [done(Some("someone@example.com"), Some("max"))], "Try again's cancel finds it finished");
-        assert_eq!(active(), None);
-    }
-
-    // A sign-in that has ended asks the CLI nothing more: accounts.rs drops its Login at the last step, and that ran
-    // `claude auth status` again before the Done went out; the saved-sign-in watcher ran it too.
-    #[test]
-    fn a_finished_claude_sign_in_runs_no_more_status() {
-        let _s = serial();
-        let out = scratch("claude-finished");
-        let home = out.join("acct");
-        fs::create_dir_all(&home).unwrap();
-        let (login, rx) = begin(spec("claude", "browser", None, Some(&home), &out, "ok"), &out);
-        assert_eq!(rest(&rx).last(), Some(&done(Some("someone@example.com"), Some("max"))));
-        let asked = || fs::read_to_string(out.join("claude.statuses")).map_or(0, |s| s.lines().count());
-        assert_eq!(asked(), 1, "the one status the Done is read from");
-        drop(login);
-        thread::sleep(Duration::from_millis(400));
-        assert_eq!(asked(), 1, "asked again after the end");
     }
 
     #[test]
@@ -1767,7 +1606,7 @@ mod tests {
         let home = out.join("acct");
         fs::create_dir_all(&home).unwrap();
         let (login, rx) = begin(spec("codex", "browser", None, Some(&home), &out, "ok"), &out);
-        assert_eq!(rest(&rx), [Step::Waiting { url: "https://auth.example/codex?state=s2".into(), opened: true, code_url: String::new() },
+        assert_eq!(rest(&rx), [Step::Waiting { url: "https://auth.example/codex?state=s2".into(), opened: true },
                                done(Some("someone@example.com"), Some("plus"))]);
         assert_eq!(opened(&out), ["https://auth.example/codex?state=s2"], "the host opens the browser once");
         let env_names = fs::read_to_string(out.join("opened.env")).unwrap();
@@ -1785,7 +1624,7 @@ mod tests {
 
         let out = scratch("codex-fail");
         let (login, rx) = begin(spec("codex", "browser", None, None, &out, "fail"), &out);
-        assert_eq!(next(&rx), Step::Waiting { url: "https://auth.example/codex?state=s2".into(), opened: true, code_url: String::new() });
+        assert_eq!(next(&rx), Step::Waiting { url: "https://auth.example/codex?state=s2".into(), opened: true });
         assert_eq!(login.code("x"), Err("Codex takes no code here".into()));
         assert_eq!(rest(&rx), [Step::Failed("Token exchange failed".into())]);
 
@@ -1804,7 +1643,7 @@ mod tests {
         let out = scratch("pi");
         let home = out.join("acct");
         let (_l, rx) = begin(spec("pi", "browser", Some("openai-codex"), Some(&home), &out, "browser"), &out);
-        assert_eq!(rest(&rx), [Step::Waiting { url: "https://auth.example/pi?state=s4".into(), opened: true, code_url: String::new() }, done(None, None)],
+        assert_eq!(rest(&rx), [Step::Waiting { url: "https://auth.example/pi?state=s4".into(), opened: true }, done(None, None)],
                    "the paste prompt raced against the browser is no step");
         assert_eq!(opened(&out), ["https://auth.example/pi?state=s4"]);
         let seen: Value = serde_json::from_slice(&fs::read(out.join("pi-login.json")).unwrap()).unwrap();
@@ -1876,7 +1715,7 @@ mod tests {
             let (login, rx) = begin(s, &out);
             let first = next(&rx);
             let pid = login.pid();
-            let Step::Waiting { url, opened, .. } = &first else { panic!("{agent}: {first:?}") };
+            let Step::Waiting { url, opened } = &first else { panic!("{agent}: {first:?}") };
             let addr = url.split('?').next().unwrap_or("");
             let keys: Vec<&str> = url.split_once('?').map(|q| q.1.split('&').filter_map(|kv| kv.split('=').next()).collect()).unwrap_or_default();
             eprintln!("{agent}: waiting after {} ms at {addr} (query keys {keys:?}), opened {opened}", t.elapsed().as_millis());
@@ -1928,7 +1767,7 @@ mod tests {
         let _s = serial();
         let out = scratch("opencode");
         let (_l, rx) = begin(spec("opencode", "browser", Some("openai"), None, &out, "ok"), &out);
-        assert_eq!(rest(&rx), [Step::Waiting { url: "https://auth.example/opencode?state=s3".into(), opened: true, code_url: String::new() }, done(None, None)]);
+        assert_eq!(rest(&rx), [Step::Waiting { url: "https://auth.example/opencode?state=s3".into(), opened: true }, done(None, None)]);
         assert_eq!(opened(&out), ["https://auth.example/opencode?state=s3"]);
         assert_eq!(calls(&out), [json!({"what": "authorize", "provider": "openai", "body": {"method": 0}}),
                                  json!({"what": "callback", "provider": "openai", "body": {"method": 0}})]);
@@ -1942,16 +1781,11 @@ mod tests {
 
         let out = scratch("opencode-code");
         let (login, rx) = begin(spec("opencode", "browser", Some("anthropic"), None, &out, "ok"), &out);
-        assert_eq!(next(&rx), Step::Waiting { url: "https://claude.example/oauth".into(), opened: true, code_url: String::new() });
+        assert_eq!(next(&rx), Step::Waiting { url: "https://claude.example/oauth".into(), opened: true });
         assert_eq!(next(&rx), Step::Code { url: "https://claude.example/oauth".into(), message: None }, "a code is the one way on");
-        // a refused code, answered false or with opencode's 400, is asked for again
-        for bad in ["bad#code", "refused#400"] {
-            login.code(bad).unwrap();
-            assert_eq!(next(&rx), Step::Code { url: "https://claude.example/oauth".into(), message: Some("opencode did not accept the code".into()) });
-        }
         login.code("good#code").unwrap();
         assert_eq!(rest(&rx), [done(None, None)]);
-        assert_eq!(calls(&out)[3]["body"], json!({"method": 1, "code": "good#code"}), "opencode numbers the api method too");
+        assert_eq!(calls(&out)[1]["body"], json!({"method": 1, "code": "good#code"}), "opencode numbers the api method too");
 
         let out = scratch("opencode-fail");
         let (_l, rx) = begin(spec("opencode", "browser", Some("openai"), None, &out, "fail"), &out);
@@ -1968,59 +1802,6 @@ mod tests {
         login.cancel();
         assert_eq!(rest(&rx), [Step::Cancelled]);
         assert!(gone(pid), "serve is killed on cancel while the callback waits");
-    }
-
-    // An opencode sign-in starts at once though `opencode --version` is slow: accounts.rs holds the accounts lock
-    // across start, and the version was read there on a binary not seen before.
-    #[test]
-    fn an_opencode_sign_in_starts_without_waiting_for_its_version() {
-        let _s = serial();
-        let out = scratch("opencode-slow-version");
-        // a binary of its own, so its version is not one read before, whose --version takes 2 s
-        let bin = out.join("bin");
-        fs::create_dir_all(&bin).unwrap();
-        let slow = format!("#!/bin/sh\n[ \"$1\" = --version ] && sleep 2\nexec {} \"$@\"\n", fakes("bin").join("opencode").display());
-        fs::write(bin.join("opencode"), slow).unwrap();
-        fs::set_permissions(bin.join("opencode"), fs::Permissions::from_mode(0o755)).unwrap();
-        let mut s = spec("opencode", "browser", Some("openai"), None, &out, "ok");
-        for (_, v) in s.env.iter_mut().filter(|(k, _)| k == "PATH") {
-            *v = format!("{}:{v}", bin.display());
-        }
-        let t = Instant::now();
-        let (_l, rx) = begin(s, &out);
-        assert!(t.elapsed() < Duration::from_secs(1), "the start took {:?}", t.elapsed());
-        assert_eq!(rest(&rx).last(), Some(&done(None, None)));
-    }
-
-    // opencode 2's code sign-in: a refused code has failed its attempt for good, so a new one starts, its page opened,
-    // and its code is asked for with "That code didn't work…"; the next code goes to the new attempt.
-    #[test]
-    fn opencode2_asks_again_on_a_new_page() {
-        let _s = serial();
-        let out = scratch("opencode2-code");
-        // a binary of its own that says it is 2 (major() keeps a version per binary)
-        let bin = out.join("bin");
-        fs::create_dir_all(&bin).unwrap();
-        let two = format!("#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'opencode v2.1.1'; exit 0; }}\nexec {} \"$@\"\n", fakes("bin").join("opencode").display());
-        fs::write(bin.join("opencode"), two).unwrap();
-        fs::set_permissions(bin.join("opencode"), fs::Permissions::from_mode(0o755)).unwrap();
-        let mut s = spec("opencode", "browser", Some("anthropic"), None, &out, "ok");
-        for (_, v) in s.env.iter_mut().filter(|(k, _)| k == "PATH") {
-            *v = format!("{}:{v}", bin.display());
-        }
-        let (login, rx) = begin(s, &out);
-        let page = |n: u32| format!("https://claude.example/oauth?attempt={n}");
-        assert_eq!(next(&rx), Step::Waiting { url: page(1), opened: true, code_url: String::new() });
-        assert_eq!(next(&rx), Step::Code { url: page(1), message: None });
-        login.code("bad#code").unwrap();
-        assert_eq!(next(&rx), Step::Waiting { url: page(2), opened: true, code_url: String::new() });
-        assert_eq!(next(&rx), Step::Code { url: page(2), message: Some("That code didn't work. Here's a new page to sign in again.".into()) });
-        login.code("good#code").unwrap();
-        assert_eq!(rest(&rx), [done(None, None)]);
-        assert_eq!(opened(&out), [page(1), page(2)]);
-        let calls: Vec<Value> = calls(&out).into_iter().take(4).collect();
-        assert_eq!(calls, [json!({"path": "", "body": {"methodID": "claude-pro"}}), json!({"path": "con_1/complete", "body": {"code": "bad#code"}}),
-                           json!({"path": "", "body": {"methodID": "claude-pro"}}), json!({"path": "con_2/complete", "body": {"code": "good#code"}})]);
     }
 
     #[test]

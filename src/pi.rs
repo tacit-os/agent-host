@@ -31,8 +31,9 @@ fn gate_file() -> Result<PathBuf, String> {
     Ok(path)
 }
 
-// `which`: --session-id <id> (new or resumed) or --fork <file>. `cmd`: agent_command's for the session's account.
-fn command(s: &Session, mut cmd: Command, which: [&str; 2]) -> Result<Command, String> {
+// `which`: --session-id <id> (new or resumed) or --fork <file>.
+fn command(s: &Session, which: [&str; 2]) -> Result<Command, String> {
+    let mut cmd = agent_command("pi", s.account.as_deref())?;
     cmd.args(["--mode", "rpc"]).args(which).arg("--no-extensions").arg("-e").arg(gate_file()?)
         .args(["--praxis-mode", s.mode_req.as_deref().unwrap_or("manual")]);
     if let Some(m) = &s.model_req {
@@ -49,11 +50,9 @@ fn command(s: &Session, mut cmd: Command, which: [&str; 2]) -> Result<Command, S
 pub fn spawn(shared: &Shared, h: &mut Host, id: &str) -> Result<(), String> {
     h.next_gen += 1;
     let gen = h.next_gen;
-    let account = h.sessions.get(id).ok_or("no such session")?.account.clone();
-    let base = crate::session_command(h, "pi", account.as_deref())?.0;
     let s = h.sessions.get_mut(id).ok_or("no such session")?;
     s.gen = gen;
-    let mut cmd = command(s, base, ["--session-id", id])?;
+    let mut cmd = command(s, ["--session-id", id])?;
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("start pi: {e}"))?;
     let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
@@ -76,7 +75,6 @@ fn started(s: &mut Session, to: std::sync::mpsc::Sender<String>, pid: u32) {
     s.last = Instant::now();
     s.stderr.clear();
     s.closing = None;
-    s.ended = None;
     s.live.clear();
     s.calls.clear();
     s.native.clear();
@@ -183,7 +181,7 @@ pub fn fork(shared: &Shared, path: &Path, cwd: &str, req: &Value, base: (Option<
         h.next_gen
     };
     s.gen = gen;
-    let mut cmd = command(&s, agent_command("pi", s.account.as_deref())?, ["--fork", from.as_str()])?;
+    let mut cmd = command(&s, ["--fork", from.as_str()])?;
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("start pi: {e}"))?;
     let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
@@ -382,11 +380,6 @@ pub fn event(h: &mut Host, id: &str, gen: u64, v: Value) {
                 _ => {}
             }
         }
-        // pi tries a failed reply again itself (overloaded, a rate limit, a 5xx, a dropped connection) and settles
-        // only after: the error it retries did not end the turn, and a retry that fails again says so anew
-        "auto_retry_start" => {
-            s.native.remove("error");
-        }
         "agent_settled" => {
             if s.state == "idle" {
                 return;
@@ -409,33 +402,5 @@ pub fn event(h: &mut Host, id: &str, gen: u64, v: Value) {
     }
     for data in out {
         relay(h, id, gen, data, Some(v.clone()));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // A turn whose reply failed once and came on pi's own retry ends as a success with the reply, not as the error.
-    #[test]
-    fn a_reply_that_came_on_a_retry_is_not_a_failed_turn() {
-        let id = "5c0f1c2e-0000-4000-8000-00000000e001";
-        let mut h = Host::default();
-        let mut s = Session::new(id, "/", "pi");
-        s.state = "working";
-        h.sessions.insert(id.into(), s);
-        let said = |m: Value| json!({"type": "message_end", "message": m});
-        // as pi 0.86.1's agent-session.js sends them: the failed reply, the retry, the reply, then settled
-        for v in [said(json!({"role": "assistant", "content": [], "stopReason": "error", "errorMessage": "529 overloaded_error: Overloaded"})),
-                  json!({"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3, "delayMs": 2000, "errorMessage": "529 overloaded_error: Overloaded"}),
-                  said(json!({"role": "assistant", "content": [{"type": "text", "text": "Done: the tests pass."}], "stopReason": "stop"})),
-                  json!({"type": "auto_retry_end", "success": true, "attempt": 1}),
-                  json!({"type": "agent_settled"})] {
-            event(&mut h, id, 0, v);
-        }
-        let (_, line) = h.sessions[id].events.back().unwrap();
-        let r = &serde_json::from_str::<Value>(line).unwrap()["data"];
-        assert_eq!((r["type"].as_str(), r["is_error"].as_bool(), r["result"].as_str()), (Some("result"), Some(false), Some("Done: the tests pass.")), "{r}");
-        assert_eq!(r["subtype"], "success");
     }
 }

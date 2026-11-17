@@ -8,7 +8,7 @@
 //!   → {"op":"hello","proto":5}   (this connection also gets pi and opencode history rows, with the protocol 5 fields)
 //!   → {"op":"list"}   {"op":"info","id":ID}
 //!   → {"op":"start","cwd":DIR,"text":?,"resume":?ID,"id":?ID,"model":?,"mode":?,"agent":?TOOL,"files":?[PATH],"images":?[PATH]}
-//!   → {"op":"fork","id":ID}   {"op":"delete","id":ID,"stop":?BOOL}   ← {"ev":"forked","id":NEW,"from":ID,"tool":T}   {"ev":"deleted","id":ID,"how":"trash"|"archive"}
+//!   → {"op":"fork","id":ID}   {"op":"delete","id":ID}   ← {"ev":"forked","id":NEW,"from":ID,"tool":T}   {"ev":"deleted","id":ID,"how":"trash"|"archive"}
 //!   → {"op":"send","id":ID,"text":TEXT,"images":?[PATH]}
 //!   → {"op":"answer","id":ID,"request":RID,"allow":BOOL,"input":?,"permissions":?,"message":?}
 //!   → {"op":"stop_task","id":ID,"task":TASK}   (one background agent, workflow run or command)
@@ -23,8 +23,7 @@
 //!   ← {"ev":"items","id":ID,"items":[..]}   (watchers: the running process's messages in transcript item form)
 //!   ← {"ev":"hello","version":V,"proto":N,"sessions":[..],"agents":{TOOL:{installed,version,signedIn,reason,caps}}}   {"ev":"sessions","sessions":[..]}   {"ev":"state","session":{..}}   {"ev":"started","id":ID,"tool":T}
 //!   ← {"ev":"event","id":ID,"seq":N,"data":<claude's own JSON line, or another agent's in Claude Code's shape>,"native":?<that agent's own message>}   (watchers only)
-//!   ← {"ev":"exit","id":ID,"code":N,"reason":"idle"|"closed"|"exited"|"crashed"|"signedOut"|"expired","stderr":[..],"ended":?"oom"}   {"ev":"ok"}   {"ev":"error","message":..}
-//!     (ended "oom": the kernel's out-of-memory killer ended it, and the session's state says so until its next process)
+//!   ← {"ev":"exit","id":ID,"code":N,"reason":"idle"|"closed"|"exited"|"crashed"|"signedOut"|"expired","stderr":[..]}   {"ev":"ok"}   {"ev":"error","message":..}
 //! Protocol 6 (hello `features`: accounts, catalog, effort; accounts.rs):
 //!   → {"op":"start",..,"account":?ID,"effort":?E}   (omitted fields from the folder's defaults, then everywhere's, then the agent's own)
 //!   → {"op":"effort","id":ID,"effort":E}   {"op":"model","id":ID,"model":"default"}   {"op":"settings","id":ID}   (Claude Code's get_settings)
@@ -83,7 +82,6 @@ struct Session {
     model_req: Option<String>, // passed on every (re)start
     effort_req: Option<String>,
     mode_req: Option<String>,
-    to_default: Vec<&'static str>, // codex: "model", "effort" chosen as the default, sent as such with its next turn
     fork_from: Option<String>, // Claude: the session this one forks, until its first message is sent
     turn_at: u64,              // when the running turn was sent (ms): what it made is swept at its result
     turn: String,              // codex: the running turn's id
@@ -98,8 +96,6 @@ struct Session {
     stops: HashMap<String, (Value, Option<String>)>, // task -> its stop record, and the task's state when it was first shown
     stopping: HashMap<String, String>, // stop_task request id -> task
     auth: Option<&'static str>, // its process said its sign-in is gone ("signedOut" | "expired")
-    limited: Option<(u64, String)>, // the plan's usage limit stopped it: when that resets (unix s, 0: not said), on which account
-    ended: Option<&'static str>, // its last process was ended by the out-of-memory killer ("oom"), until the next starts
     state: &'static str, // "working" | "waiting" | "idle"
     used: bool,          // has a transcript, so a restart must --resume
     to_child: Option<Sender<String>>, // lines for the process's stdin: its writer thread has it
@@ -130,7 +126,6 @@ impl Session {
             model_req: None,
             effort_req: None,
             mode_req: None,
-            to_default: Vec::new(),
             fork_from: None,
             turn_at: 0,
             turn: String::new(),
@@ -145,8 +140,6 @@ impl Session {
             stops: HashMap::new(),
             stopping: HashMap::new(),
             auth: None,
-            limited: None,
-            ended: None,
             state: "idle",
             used: false,
             to_child: None,
@@ -176,24 +169,7 @@ impl Session {
         if let Some(f) = &self.fork_from {
             s["from"] = json!(f);
         }
-        if let Some(at) = self.limit(now_ms()) {
-            s["limited"] = json!({"resetsAt": (at > 0).then_some(at)});
-        }
-        if let Some(e) = self.ended {
-            s["ended"] = json!(e);
-        }
         s
-    }
-
-    // The usage limit that stopped it, while it holds: until its reset time, and on the account it was reached on.
-    fn limit(&self, now: u64) -> Option<u64> {
-        let (at, on) = self.limited.as_ref()?;
-        (*on == accounts::account_id(self.tool, self.account.as_deref()) && (*at == 0 || at * 1000 > now)).then_some(*at)
-    }
-
-    // Stopped by the usage limit `info` describes (Claude Code's rate_limit_info).
-    fn limit_by(&mut self, info: &Value) {
-        self.limited = Some((info["resetsAt"].as_u64().unwrap_or(0), accounts::account_id(self.tool, self.account.as_deref())));
     }
 }
 
@@ -224,12 +200,9 @@ struct Host {
     // control requests whose answer goes back to the client that asked (rewind, side_question):
     // request id -> (client, its tag, session)
     replies: HashMap<String, (u64, Value, String)>,
-    // the keys the request being handled will start a process with, read before the lock (keys_ahead)
-    ready: Option<Ready>,
 }
 
 type Shared = Arc<Mutex<Host>>;
-type Ready = (&'static str, Option<String>, Result<accounts::Spawn, String>); // agent, account, its keys
 type Past = Arc<Mutex<History>>;
 
 impl Host {
@@ -320,44 +293,11 @@ fn agent_command(agent: &str, account: Option<&str>) -> Result<Command, String> 
     accounts::command(agent, account)
 }
 
-// A session's process command (accounts::command_with), from the keys keys_ahead read when they are its agent's
-// and account's.
-fn session_command(h: &mut Host, agent: &str, account: Option<&str>) -> Result<(Command, Option<String>), String> {
-    match h.ready.take() {
-        Some((a, acct, keys)) if a == agent && acct.as_deref() == account => keys.map(|sp| accounts::command_from(agent, sp)),
-        _ => accounts::command_with(agent, account),
-    }
-}
-
-// The keys a request that starts a Claude Code or pi process will need, read before the host's lock is taken: the
-// keyring can take seconds to answer (busctl, then secret-tool, for every key), and every session's output, client
-// and permission answer waits on that lock. None: the request starts no process.
-fn keys_ahead(shared: &Shared, req: &Value, tool: Option<&'static str>) -> Option<Ready> {
-    let agent = tool.filter(|t| matches!(*t, "claude" | "pi"))?;
-    let op = req["op"].as_str().unwrap_or("");
-    if !matches!(op, "start" | "send" | "rewind" | "rewind_files" | "side_question" | "settings") {
-        return None;
-    }
-    let id = if op == "start" { req["resume"].as_str().or(req["id"].as_str()) } else { req["id"].as_str() };
-    // a start's account replaces the session's (take_requests)
-    let asked = req["account"].as_str().filter(|_| op == "start").map(str::to_string);
-    let live = id.and_then(|id| shared.lock().unwrap().sessions.get(id).map(|s| (s.to_child.is_some() || s.pid != 0, s.account.clone())));
-    let account = match live {
-        Some((true, _)) => return None, // its process runs, or is still closing: nothing is started
-        Some((false, had)) => asked.or(had),
-        None if op == "start" => asked,
-        None => return None,
-    };
-    let keys = accounts::keys_for(agent, account.as_deref());
-    Some((agent, account, keys))
-}
-
 // `cmd` run in a systemd scope of its own with a memory cap, so one runaway agent cannot take the
-// machine with it. MemoryMax counts memory only: with no swap cap a session past MemoryHigh went on
-// into swap (a session reached 3 GB plus 9.2 GB of swap, 2026-11-12) until the whole desktop froze.
+// machine with it.
 fn in_scope(cmd: &Command, unit: &str) -> Command {
     let mut s = Command::new("systemd-run");
-    s.args(["--user", "--scope", "--quiet", "--collect", "-p", "MemoryHigh=3G", "-p", "MemoryMax=5G", "-p", "MemorySwapMax=2G"])
+    s.args(["--user", "--scope", "--quiet", "--collect", "-p", "MemoryHigh=3G", "-p", "MemoryMax=5G"])
         .arg(format!("--unit={unit}"))
         .arg("--")
         .arg(cmd.get_program())
@@ -381,17 +321,10 @@ fn spawn(shared: &Shared, h: &mut Host, id: &str) -> Result<(), String> {
         Some(t) => return Err(format!("a {t} session has no process of its own")),
         None => return Err("no such session".into()),
     }
-    // One process per conversation. Another that has it open (a terminal, or the one a previous host started, which
-    // finishes its turn after the host has gone) would write the same transcript beside this one. The host has no
-    // process of its own for the session here: start, wake and fork spawn only once it has exited.
-    if let Some(pid) = history::holder_outside(id, 0) {
-        return Err(format!("Another Claude Code process (pid {pid}) has this session open. Send again once it has closed."));
-    }
     h.next_gen += 1;
     let gen = h.next_gen;
-    let account = h.sessions.get(id).ok_or("no such session")?.account.clone();
-    let (mut cmd, key) = session_command(h, "claude", account.as_deref())?;
     let s = h.sessions.get_mut(id).ok_or("no such session")?;
+    let (mut cmd, key) = accounts::command_with("claude", s.account.as_deref())?;
     cmd.args(["-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
               "--include-partial-messages", "--replay-user-messages", "--permission-prompt-tool", "stdio",
               // bypassPermissions as a choice, not the default: without it a live switch to Full access is refused
@@ -442,7 +375,6 @@ fn spawn(shared: &Shared, h: &mut Host, id: &str) -> Result<(), String> {
     s.tasks.clear();
     s.stopping.clear();
     s.auth = None;
-    s.ended = None;
     // The app gives each background agent, workflow and command its own Stop (stop_task), so the
     // turn's interrupt is declared to spare them: without this it kills them all.
     let init = json!({"type": "control_request", "request_id": format!("host-init-{gen}"),
@@ -471,40 +403,13 @@ fn write_in(mut stdin: ChildStdin, id: &str) -> Sender<String> {
     tx
 }
 
-// Each line of `r` until it ends, a byte that is not UTF-8 read as U+FFFD. BufRead::lines() fails on such a line,
-// and a reader that stopped there left the process writing into a pipe nobody drained.
-fn each_line(r: impl std::io::Read, mut f: impl FnMut(String)) {
-    let mut r = BufReader::new(r);
-    let mut buf = Vec::new();
-    while r.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
-        f(String::from_utf8_lossy(&buf).trim_end_matches(['\n', '\r']).to_string());
-        buf.clear();
+fn read_out<R: std::io::Read>(shared: Shared, id: String, gen: u64, out: R, mut child: Child) {
+    for line in BufReader::new(out).lines() {
+        let Ok(line) = line else { break };
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        on_event(&mut shared.lock().unwrap(), &id, gen, v);
     }
-}
-
-fn read_out<R: std::io::Read>(shared: Shared, id: String, gen: u64, out: R, child: Child) {
-    read_out_in(shared, id, gen, out, child, Path::new("/sys/fs/cgroup"));
-}
-
-// `cgroups`: where the cgroup tree is (a test's copy of it).
-fn read_out_in<R: std::io::Read>(shared: Shared, id: String, gen: u64, out: R, mut child: Child, cgroups: &Path) {
-    // the process's scope, found at its first line: systemd-run has moved into the scope before it starts the agent
-    let (pid, mut scope, began) = (child.id(), None, now_ms() / 1000);
-    each_line(out, |line| {
-        if scope.is_none() {
-            scope = Some(scope_of(cgroups, pid));
-        }
-        if let Ok(v) = serde_json::from_str::<Value>(&line) {
-            on_event(&mut shared.lock().unwrap(), &id, gen, v);
-        }
-    });
-    // Read at once: systemd removes the scope a few ms after its last process has gone (--collect), its count with it
-    let events = scope.flatten().map(|d| (fs::read_to_string(d.join("memory.events")).ok(), d));
     let code = child.wait().ok().and_then(|s| s.code());
-    // An out-of-memory kill in the scope ends the session either way: the agent's own, or systemd stopping the scope
-    // after another process's (OOMPolicy=stop). Asked only of an exit the host did not ask for, outside its lock.
-    let asked = shared.lock().unwrap().sessions.get(&id).is_none_or(|s| s.gen != gen || s.closing.is_some() || s.auth.is_some());
-    let oom = !asked && events.is_some_and(|(e, d)| e.map_or_else(|| oom_logged(&d, began), |e| oom_kills(&e) > 0));
     let mut h = shared.lock().unwrap();
     // The exit code alone misleads: after an interrupted turn, closing stdin exits with 1.
     let (reason, stderr): (&str, Vec<String>) = match h.sessions.get_mut(&id) {
@@ -526,9 +431,7 @@ fn read_out_in<R: std::io::Read>(shared: Shared, id: String, gen: u64, out: R, m
             s.calls.clear();
             s.tasks.clear();
             s.stopping.clear();
-            let (closing, auth) = (s.closing.take(), s.auth.take());
-            s.ended = (oom && closing.is_none() && auth.is_none()).then_some("oom");
-            match (closing, auth) {
+            match (s.closing.take(), s.auth.take()) {
                 (Some(r), _) => (r, Vec::new()),
                 (None, Some(r)) => (r, s.stderr.iter().cloned().collect()),
                 (None, None) if code == Some(0) => ("exited", Vec::new()),
@@ -537,11 +440,7 @@ fn read_out_in<R: std::io::Read>(shared: Shared, id: String, gen: u64, out: R, m
         }
         _ => return,
     };
-    let mut exit = json!({"ev": "exit", "id": id, "code": code, "reason": reason, "stderr": stderr});
-    if let Some(e) = h.sessions.get(&id).and_then(|s| s.ended) {
-        exit["ended"] = json!(e);
-    }
-    h.to_all(&exit);
+    h.to_all(&json!({"ev": "exit", "id": id, "code": code, "reason": reason, "stderr": stderr}));
     // what the session still owed a client is answered, so nobody waits for it
     let owed: Vec<String> = h.replies.iter().filter(|(_, r)| r.2 == id).map(|(k, _)| k.clone()).collect();
     for rid in owed {
@@ -553,37 +452,9 @@ fn read_out_in<R: std::io::Read>(shared: Shared, id: String, gen: u64, out: R, m
     h.announce(&id);
 }
 
-// The cgroup of the scope process `pid` runs in, under `cgroups`; None outside a scope (the host's own service).
-fn scope_of(cgroups: &Path, pid: u32) -> Option<PathBuf> {
-    let cg = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
-    let path = cg.lines().find_map(|l| l.strip_prefix("0::"))?;
-    path.ends_with(".scope").then(|| cgroups.join(path.trim_start_matches('/')))
-}
-
-// How many processes the out-of-memory killer has ended in a scope, from its memory.events (oom_kill).
-fn oom_kills(events: &str) -> u64 {
-    events.lines().find_map(|l| l.strip_prefix("oom_kill ")?.trim().parse().ok()).unwrap_or(0)
-}
-
-// Whether systemd logged that the out-of-memory killer ended processes in the scope `dir` was (its unit) since `since`
-// (unix s), when the scope has gone: SD_MESSAGE_UNIT_OUT_OF_MEMORY in the user journal, written as systemd saw the kill,
-// before it removed the scope. Asked again briefly for a record journald has not written yet; no journal reads as none.
-fn oom_logged(dir: &Path, since: u64) -> bool {
-    let Some(unit) = dir.file_name().and_then(|u| u.to_str()) else { return false };
-    for _ in 0..10 {
-        let out = Command::new("journalctl").args(["--user", "--no-pager", "-q", "-o", "cat", "-u", unit, "MESSAGE_ID=fe6faa94e7774663a0da52717891d8ef"])
-            .arg(format!("--since=@{}", since.saturating_sub(1))).stdin(Stdio::null()).stderr(Stdio::null()).output();
-        match out {
-            Ok(o) if o.status.success() && !o.stdout.is_empty() => return true,
-            Ok(o) if o.status.success() => thread::sleep(Duration::from_millis(50)),
-            _ => return false,
-        }
-    }
-    false
-}
-
 fn read_err(shared: Shared, id: String, gen: u64, err: ChildStderr) {
-    each_line(err, |line| {
+    for line in BufReader::new(err).lines() {
+        let Ok(line) = line else { break };
         let line = keys::redact(&line).into_owned();
         eprintln!("[{}] {line}", &id[..8]);
         let mut h = shared.lock().unwrap();
@@ -596,7 +467,7 @@ fn read_err(shared: Shared, id: String, gen: u64, err: ChildStderr) {
                 s.stderr.pop_front();
             }
         }
-    });
+    }
 }
 
 // A line of a session's own process: Claude Code's are relayed as they are, pi's translated.
@@ -706,15 +577,6 @@ fn relay(h: &mut Host, id: &str, gen: u64, mut v: Value, mut native: Option<Valu
         "system" if v["subtype"] == "commands_changed" => {
             accounts::note_commands("claude", s.account.as_deref(), &s.cwd, v["commands"].clone());
         }
-        // the plan's usage limit, as Claude Code reports each change of it: refused, and not run on paid extra usage,
-        // every turn stops at once until it resets
-        "rate_limit_event" => {
-            let (i, was) = (&v["rate_limit_info"], s.limited.take());
-            if i["status"] == "rejected" && i["isUsingOverage"] != true {
-                s.limit_by(i);
-            }
-            changed = was != s.limited;
-        }
         "result" => {
             if s.pending.is_empty() {
                 s.state = "idle";
@@ -723,8 +585,6 @@ fn relay(h: &mut Host, id: &str, gen: u64, mut v: Value, mut native: Option<Valu
             if v["is_error"] == true {
                 auth = accounts::auth_failure(s.tool, v["result"].as_str().unwrap_or(""))
                     .or((v["authError"] == true).then_some("signedOut"));
-            } else {
-                s.limited = None; // a turn that ended well: the limit has lifted
             }
             // what the turn made beside its tool-named writes (a script's output, a download)
             if s.turn_at > 0 {
@@ -751,12 +611,6 @@ fn relay(h: &mut Host, id: &str, gen: u64, mut v: Value, mut native: Option<Valu
         }
         "assistant" | "user" if v["parent_tool_use_id"].is_string() => {}
         "assistant" | "user" => {
-            // the reply a turn stopped by the limit ends on says when it resets too (a process that started limited
-            // may never see the limit change)
-            if v["api_error"] == "usage_limit_reached" {
-                s.limit_by(&v["api_error_params"]["rate_limit_info"]);
-                changed = true;
-            }
             history::claude_item(&v, &mut s.live, &mut s.calls, true);
             items = true;
         }
@@ -883,16 +737,6 @@ fn released(h: &mut Host, id: &str, reason: &str, stderr: Vec<String>) {
     h.announce(id);
 }
 
-// A usage limit whose reset time has passed, or that its session's account no longer has, is let go and said.
-fn lift_limits(h: &mut Host) {
-    let now = now_ms();
-    let lifted: Vec<String> = h.sessions.values().filter(|s| s.limited.is_some() && s.limit(now).is_none()).map(|s| s.id.clone()).collect();
-    for id in lifted {
-        h.sessions.get_mut(&id).unwrap().limited = None;
-        h.announce(&id);
-    }
-}
-
 // A session closed while idle is started again (resumed) for anything that needs its process.
 fn wake(shared: &Shared, h: &mut Host, id: &str) -> Result<(), String> {
     let s = h.sessions.get(id).ok_or("no such session")?;
@@ -1004,7 +848,6 @@ fn start(shared: &Shared, h: &mut Host, req: &Value, tool: &'static str) -> Resu
     if !valid_id(&id) {
         return Err(format!("not a session id: {id}"));
     }
-    let fresh = !h.sessions.contains_key(&id);
     let s = h.sessions.entry(id.clone()).or_insert_with(|| Session::new(&id, cwd, tool));
     if s.tool != tool {
         return Err(format!("{id} is a {} session", s.tool));
@@ -1013,17 +856,11 @@ fn start(shared: &Shared, h: &mut Host, req: &Value, tool: &'static str) -> Resu
         s.used = true;
     }
     take_requests(s, req);
-    if s.to_child.is_none() && s.pid == 0 {
-        if let Err(e) = spawn(shared, h, &id) {
-            // a session that never ran (a locked keyring, a removed account) is not kept, nor is it recorded as ours
-            if fresh {
-                h.sessions.remove(&id);
-            }
-            return Err(e);
-        }
-    }
     if resume.is_none() && req["id"].as_str().is_none() {
         own(&id);
+    }
+    if s.to_child.is_none() && s.pid == 0 {
+        spawn(shared, h, &id)?;
     }
     if let Some(t) = req["text"].as_str() {
         send_message(shared, h, &id, t, &path_list(req, "images"), &path_list(req, "files"))?;
@@ -1034,15 +871,6 @@ fn start(shared: &Shared, h: &mut Host, req: &Value, tool: &'static str) -> Resu
 
 fn path_list(req: &Value, key: &str) -> Vec<String> {
     req[key].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect()
-}
-
-// Every permission request still open on the session is refused, for an interrupt. An error (the agent had
-// already dropped it) is nothing to report: the card is gone either way.
-fn refuse_pending(h: &mut Host, id: &str) {
-    let open: Vec<Value> = h.sessions.get(id).map(|s| s.pending.iter().map(|p| p["request"].clone()).collect()).unwrap_or_default();
-    for rid in open {
-        let _ = answer(h, id, &json!({"op": "answer", "id": id, "request": rid, "allow": false, "message": "Stopped by the user.", "interrupt": true}));
-    }
 }
 
 fn answer(h: &mut Host, id: &str, req: &Value) -> Result<(), String> {
@@ -1070,9 +898,6 @@ fn answer(h: &mut Host, id: &str, req: &Value) -> Result<(), String> {
     } else {
         json!({"behavior": "deny", "message": req["message"].as_str().unwrap_or("Denied in the Claude app.")})
     };
-    if req["interrupt"] == true && req["allow"].as_bool() != Some(true) {
-        response["interrupt"] = json!(true);
-    }
     // "Always allow": the client passes back the suggestions it picked and Claude saves them.
     if let Some(perms) = req.get("permissions") {
         response["updatedPermissions"] = perms.clone();
@@ -1134,18 +959,15 @@ fn handle(shared: &Shared, h: &mut Host, cid: u64, req: &Value, tool: Option<&'s
             Ok(ok)
         }
         "interrupt" => {
-            // The cards the turn is stopped under are refused first: agents do not all take a stop as the end
-            // of a question, and a card left standing kept asking about a tool that would never run (a
-            // follow-up sent instead of an answer left it up until Cancel was pressed).
-            refuse_pending(h, &id);
-            let stopped = match tool {
-                "codex" => codex::interrupt(h, &id),
-                "opencode" => opencode::interrupt(h, &id),
-                "pi" => pi::interrupt(h, &id),
-                _ => h.control(&id, json!({"subtype": "interrupt"})).map(drop),
-            };
-            h.announce(&id);
-            stopped.map(|_| ok)
+            match tool {
+                "codex" => codex::interrupt(h, &id)?,
+                "opencode" => opencode::interrupt(h, &id)?,
+                "pi" => pi::interrupt(h, &id)?,
+                _ => {
+                    h.control(&id, json!({"subtype": "interrupt"}))?;
+                }
+            }
+            Ok(ok)
         }
         // Answered when Claude Code answers (on_event): rewind the conversation to just before one
         // of your messages; see or undo the file changes made since one; ask aside without
@@ -1186,10 +1008,6 @@ fn handle(shared: &Shared, h: &mut Host, cid: u64, req: &Value, tool: Option<&'s
             let alive = s.to_child.is_some();
             let was = std::mem::replace(&mut s.effort, value.clone().unwrap_or_default());
             s.effort_req = value.clone();
-            s.to_default.retain(|f| *f != "effort");
-            if tool == "codex" && value.is_none() {
-                s.to_default.push("effort");
-            }
             if tool == "claude" && alive {
                 let rid = h.control(&id, json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": value}}))?;
                 h.sessions.get_mut(&id).unwrap().ctl.insert(rid, ("effort", was));
@@ -1212,13 +1030,8 @@ fn handle(shared: &Shared, h: &mut Host, cid: u64, req: &Value, tool: Option<&'s
             } else {
                 s.model_req = (!default).then(|| value.clone());
                 s.model = value.clone();
-                s.to_default.retain(|f| *f != "model");
-                if tool == "codex" && default {
-                    s.to_default.push("model");
-                }
             }
-            // Codex takes both with its next turn (a default as the one a new thread gets: codex::defaults), opencode a
-            // model; an opencode mode changes its rules now
+            // Codex takes both with its next turn, opencode a model; an opencode mode changes its rules now
             if tool == "pi" && alive && !default {
                 pi::set(h, &id, op, &value)?;
             } else if tool == "opencode" && alive && op == "mode" {
@@ -1355,15 +1168,12 @@ fn serve(shared: Shared, past: Past, stream: UnixStream) {
             });
             continue;
         }
-        let ready = keys_ahead(&shared, &req, tool);
         let mut h = shared.lock().unwrap();
-        h.ready = ready;
         let mut reply = if req.is_object() {
             handle(&shared, &mut h, cid, &req, tool).unwrap_or_else(|e| json!({"ev": "error", "message": e}))
         } else {
             json!({"ev": "error", "message": "not a JSON object"})
         };
-        h.ready = None; // keys nothing started with are not kept
         // a request answered later (rewind, side_question) sends its reply then
         if reply["ev"] == "deferred" {
             continue;
@@ -1455,13 +1265,9 @@ fn fork(shared: &Shared, past: &Past, req: &Value) -> Result<Value, String> {
             s.fork_from = Some(from.to_string());
             (s.mode_req, s.model_req, s.account) = (mode, model, account);
             take_requests(&mut s, req);
-            let ready = ("claude", s.account.clone(), accounts::keys_for("claude", s.account.as_deref()));
             let mut h = shared.lock().unwrap();
             h.sessions.insert(id.clone(), s);
-            h.ready = Some(ready);
-            let started = spawn(shared, &mut h, &id);
-            h.ready = None;
-            if let Err(e) = started {
+            if let Err(e) = spawn(shared, &mut h, &id) {
                 h.sessions.remove(&id);
                 return Err(e);
             }
@@ -1473,34 +1279,10 @@ fn fork(shared: &Shared, past: &Past, req: &Value) -> Result<Value, String> {
     Ok(json!({"ev": "forked", "id": id, "from": from, "tool": tool}))
 }
 
-// Why a delete is refused while process `pid` has the session open: a terminal, or the process a previous host
-// started, whose turn Praxis follows until it ends (Host.qml's leftovers), in Praxis's words for it.
-fn held_by(pid: u32, id: &str) -> String {
-    if history::in_session_scope(pid, id) { "Still finishing a turn from before the background service restarted".into() } else { "Open in a terminal".into() }
-}
-
 // A session gone from the app: Claude Code's and pi's files to the Trash; Codex and opencode keep
 // theirs, archived (their own way of hiding a session, which can be undone in them).
 fn delete(shared: &Shared, past: &Past, req: &Value) -> Result<Value, String> {
     let id = req["id"].as_str().ok_or("delete needs an id")?;
-    // refused before anything is stopped: a terminal that has the session open (the host's own process for it is not one).
-    // With `stop`, a turn the previous host's process is finishing is ended first, as Praxis's Stop ends it (TERM to
-    // that process), and waited for.
-    let own = shared.lock().unwrap().sessions.get(id).map_or(0, |s| s.pid);
-    let (stop, until, mut ended) = (req["stop"] == true, Instant::now() + Duration::from_secs(20), None);
-    while let Some(pid) = history::holder_outside(id, own) {
-        if ended != Some(pid) {
-            if !stop || !history::in_session_scope(pid, id) {
-                return Err(held_by(pid, id));
-            }
-            let _ = Command::new("kill").args(["-s", "TERM", "--", &pid.to_string()]).stdin(Stdio::null()).stderr(Stdio::null()).status();
-            ended = Some(pid);
-        }
-        if Instant::now() > until {
-            return Err("The session is still closing; try again.".into());
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
     // a live session is closed first (a running Codex or opencode turn is stopped), and its process
     // waited for, so nothing writes its files after they have gone
     let live = {
@@ -1523,8 +1305,8 @@ fn delete(shared: &Shared, past: &Past, req: &Value) -> Result<Value, String> {
             thread::sleep(Duration::from_millis(100));
         }
     }
-    if let Some(pid) = history::terminal_holder(id) {
-        return Err(held_by(pid, id));
+    if history::terminal_holder(id).is_some() {
+        return Err("Open in a terminal".into());
     }
     let located = locate(past, id);
     let tool = live.or(located.as_ref().ok().map(|l| l.1)).ok_or(format!("no transcript for {id}"))?;
@@ -1672,20 +1454,18 @@ fn past_op(shared: &Shared, past: &Past, op: &str, req: &Value, full: bool) -> R
             let (path, tool) = locate(past, id)?;
             if op == "results" || op == "read_reports" || op == "ask" {
                 let agents = if tool == "claude" { agents_reply(shared, &path, id) } else { json!({}) };
-                // a turn is running only while the host's session is mid-turn (working, or waiting on an answer)
-                let working = shared.lock().unwrap().sessions.get(id).is_some_and(|s| s.state != "idle");
                 if op == "read_reports" {
-                    return Ok(json!({"ev": op, "id": id, "queued": results::read_reports(&path, tool, &agents, id, working)}));
+                    return Ok(json!({"ev": op, "id": id, "queued": results::read_reports(&path, tool, &agents, id)}));
                 }
                 if op == "ask" {
                     let q = req["q"].as_str().filter(|q| !q.trim().is_empty()).ok_or("ask needs a question")?;
-                    let mut a = results::ask(&path, tool, &agents, id, working, q)?;
+                    let mut a = results::ask(&path, tool, &agents, id, q)?;
                     a["ev"] = json!("ask");
                     a["id"] = json!(id);
                     a["q"] = json!(q);
                     return Ok(a);
                 }
-                let mut r = results::results(&path, tool, &agents, id, working);
+                let mut r = results::results(&path, tool, &agents, id);
                 r["ev"] = json!("results");
                 r["id"] = json!(id);
                 return Ok(r);
@@ -1878,7 +1658,6 @@ fn main() {
             close(&mut h, &id, "idle");
             h.announce(&id);
         }
-        lift_limits(&mut h);
         // a shared server with no session left on it goes too
         codex::reap(&mut h, idle);
         opencode::reap(&mut h, idle);
@@ -1889,355 +1668,5 @@ fn main() {
     for stream in listener.incoming().flatten() {
         let (sh, pa) = (shared.clone(), past.clone());
         thread::spawn(move || serve(sh, pa, stream));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // HOME and the accounts file for these tests (and any other that reaches the accounts state): start
-    // writes ~/.local/state, delete reads ~/.claude/sessions, accounts keep their folders under ~/.local/share
-    pub(crate) fn scratch_home() -> PathBuf {
-        static HOME: OnceLock<PathBuf> = OnceLock::new();
-        HOME.get_or_init(|| {
-            let p = env::temp_dir().join(format!("agent-host-main-test-{}", process::id()));
-            let _ = fs::remove_dir_all(&p);
-            fs::create_dir_all(&p).unwrap();
-            env::set_var("HOME", &p);
-            env::set_var("AGENT_HOST_CONFIG", p.join(".config/agent-host"));
-            p
-        })
-        .clone()
-    }
-
-    // The opencode database under scratch_home, for the tests that write it: one at a time, or sqlite refuses one.
-    pub(crate) fn opencode_db_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    // The host's own drop-in caps its swap as in_scope caps a session's: MemoryMax counts memory only, so with no
-    // MemorySwapMax a host past MemoryHigh went on into swap without a bound.
-    #[test]
-    fn the_host_caps_its_swap_as_its_sessions_do() {
-        let conf = include_str!("../contrib/systemd/agent-host.service.d/90-memory.conf");
-        let set = |key: &str| conf.lines().find_map(|l| l.trim().strip_prefix(&format!("{key}=")).map(str::to_string));
-        let scope = in_scope(&Command::new("true"), "agent-test");
-        let args: Vec<String> = scope.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        let session = args.iter().find_map(|a| a.strip_prefix("MemorySwapMax=")).map(str::to_string);
-        assert!(session.is_some(), "sessions run with no swap cap: {args:?}");
-        assert!(set("MemoryMax").is_some(), "the host's drop-in has no MemoryMax");
-        assert_eq!(set("MemorySwapMax"), session, "the host's swap is not capped as its sessions' is");
-    }
-
-    #[test]
-    fn a_start_that_cannot_spawn_leaves_no_session() {
-        let home = scratch_home();
-        let shared: Shared = Arc::new(Mutex::new(Host::default()));
-        let mut h = shared.lock().unwrap();
-        // a codex session has no process of its own, so its spawn is refused
-        let r = start(&shared, &mut h, &json!({"op": "start", "cwd": home.to_str().unwrap()}), "codex");
-        assert!(r.is_err());
-        assert!(h.sessions.is_empty(), "the failed start left a session in the list");
-        assert!(!history::own_file().exists(), "the failed start was recorded as ours");
-    }
-
-    // ~/.claude/sessions/<pid>.json as Claude Code writes it for a process that has the session open
-    fn hold(home: &Path, id: &str, pid: u32) {
-        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-        let start = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap().to_string();
-        let dir = home.join(".claude/sessions");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(format!("{pid}.json")), json!({"sessionId": id, "pid": pid, "procStart": start}).to_string()).unwrap();
-    }
-
-    #[test]
-    fn a_refused_delete_has_not_closed_the_session() {
-        let home = scratch_home();
-        let id = "4a0f1c2e-0000-4000-8000-00000000d001";
-        hold(&home, id, process::id());
-        let shared: Shared = Arc::new(Mutex::new(Host::default()));
-        let (tx, _rx) = channel::<String>();
-        {
-            let mut h = shared.lock().unwrap();
-            let mut s = Session::new(id, home.to_str().unwrap(), "claude");
-            s.to_child = Some(tx);
-            h.sessions.insert(id.into(), s);
-        }
-        let past: Past = Arc::new(Mutex::new(History::default()));
-        let r = delete(&shared, &past, &json!({"op": "delete", "id": id}));
-        assert_eq!(r.unwrap_err(), "Open in a terminal");
-        let h = shared.lock().unwrap();
-        assert!(h.sessions[id].to_child.is_some(), "the refused delete closed the session's process");
-    }
-
-    // A line that is not UTF-8 is read on past, on stdout and on stderr: the readers ended at it, the process's
-    // pipes were no longer drained, and the session was never seen to exit.
-    #[test]
-    fn a_line_that_is_not_utf8_is_read_on_past() {
-        let id = "4a0f1c2e-0000-4000-8000-00000000d004";
-        let shared: Shared = Arc::new(Mutex::new(Host::default()));
-        let mut s = Session::new(id, "/", "claude");
-        (s.gen, s.pid) = (1, 1);
-        shared.lock().unwrap().sessions.insert(id.into(), s);
-        let mut child = Command::new("sh").args(["-c", r"printf 'bad \377 byte\nlater\n' >&2"]).stderr(Stdio::piped()).spawn().unwrap();
-        read_err(shared.clone(), id.into(), 1, child.stderr.take().unwrap());
-        let out = b"\xff not json\n{\"type\": \"system\", \"subtype\": \"init\", \"model\": \"after-the-bad-line\"}\n";
-        read_out(shared.clone(), id.into(), 1, &out[..], child);
-        let h = shared.lock().unwrap();
-        let s = &h.sessions[id];
-        assert_eq!(s.model, "after-the-bad-line");
-        assert_eq!((s.pid, s.stderr.iter().cloned().collect::<Vec<_>>()), (0, vec!["bad \u{FFFD} byte".to_string(), "later".to_string()]));
-    }
-
-    // The exit a session's process ended with, and its state after: what read_out tells clients.
-    fn exit_and_state(shared: &Shared, id: &str, mut child: Child, cgroups: &Path) -> (Value, Value) {
-        let (a, b) = UnixStream::pair().unwrap();
-        shared.lock().unwrap().clients.insert(1, Client { out: a, watching: HashSet::new(), proto: 5, history: 0, accounts: false });
-        let stdout = child.stdout.take().unwrap();
-        read_out_in(shared.clone(), id.into(), 1, stdout, child, cgroups);
-        b.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        let exit = BufReader::new(b).lines().map_while(Result::ok).filter_map(|l| serde_json::from_str::<Value>(&l).ok())
-            .find(|v| v["ev"] == "exit").expect("an exit");
-        let state = shared.lock().unwrap().sessions[id].summary();
-        (exit, state)
-    }
-
-    // A process the out-of-memory killer ended leaves its session saying so: ended "oom" on its exit and in its state,
-    // from its scope's memory.events (a copy of the cgroup tree here, with the count in it). Another crash does not,
-    // nor a process the host closed. Runs where the test's children are in a scope (a terminal's, or agent-host's).
-    #[test]
-    fn an_out_of_memory_kill_is_said() {
-        let root = env::temp_dir().join(format!("agent-host-cgroups-{}", process::id()));
-        for (n, (kills, closing, reason, ended)) in [(1, None, "crashed", Some("oom")), (0, None, "crashed", None), (1, Some("idle"), "idle", None)]
-            .into_iter().enumerate() {
-            let id = format!("4a0f1c2e-0000-4000-8000-00000000d10{n}");
-            let shared: Shared = Arc::new(Mutex::new(Host::default()));
-            let mut s = Session::new(&id, "/", "claude");
-            (s.gen, s.pid, s.closing) = (1, 1, closing);
-            shared.lock().unwrap().sessions.insert(id.clone(), s);
-            // its first line, then killed once the test lets go of its stdin
-            let mut child = Command::new("sh").args(["-c", r#"echo '{"type": "system", "subtype": "init", "model": "m"}'; read x; kill -9 $$"#])
-                .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-            let Some(scope) = scope_of(&root, child.id()) else {
-                eprintln!("an_out_of_memory_kill_is_said: the test does not run in a scope, so there is nothing to read");
-                let _ = child.kill();
-                let _ = child.wait();
-                return;
-            };
-            fs::create_dir_all(&scope).unwrap();
-            fs::write(scope.join("memory.events"), format!("low 0\nhigh 40\nmax 12\noom 1\noom_kill {kills}\noom_group_kill 0\n")).unwrap();
-            let stdin = child.stdin.take();
-            let (sh, i, r) = (shared.clone(), id.clone(), root.clone());
-            let reader = thread::spawn(move || exit_and_state(&sh, &i, child, &r));
-            let until = Instant::now() + Duration::from_secs(5);
-            while shared.lock().unwrap().sessions[&id].model != "m" && Instant::now() < until {
-                thread::sleep(Duration::from_millis(10));
-            }
-            drop(stdin);
-            let (exit, state) = reader.join().unwrap();
-            assert_eq!((exit["reason"].as_str(), exit["ended"].as_str(), state["ended"].as_str()), (Some(reason), ended, ended), "case {n}");
-        }
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    // A real out-of-memory kill, in a real scope with a 64 MB cap, and a real kill that is not one: cargo test --
-    // --ignored a_real_out_of_memory_kill. The scope is often gone before its memory.events is read; then the journal says.
-    #[test]
-    #[ignore = "runs a real systemd scope"]
-    fn a_real_out_of_memory_kill_is_said() {
-        let fill = r#"import time; print('{"type": "system", "subtype": "init"}', flush=True); time.sleep(0.5); x = bytearray(b"x") * (512 << 20)"#;
-        let die = r#"import os, time; print('{"type": "system", "subtype": "init"}', flush=True); time.sleep(0.5); os.kill(os.getpid(), 9)"#;
-        for (n, (script, ended)) in [(fill, json!("oom")), (die, Value::Null)].into_iter().enumerate() {
-            let id = format!("4a0f1c2e-0000-4000-8000-00000000d10{}", 7 + n);
-            let shared: Shared = Arc::new(Mutex::new(Host::default()));
-            let mut s = Session::new(&id, "/", "claude");
-            (s.gen, s.pid) = (1, 1);
-            shared.lock().unwrap().sessions.insert(id.clone(), s);
-            let mut child = Command::new("systemd-run")
-                .args(["--user", "--scope", "--quiet", "--collect", "-p", "MemoryMax=64M", "-p", "MemorySwapMax=0"])
-                .arg(format!("--unit=agent-test-oom-{}-{n}", process::id())).args(["--", "python3", "-c", script])
-                .stdout(Stdio::piped()).spawn().unwrap();
-            let out = child.stdout.take().unwrap();
-            let t = Instant::now();
-            read_out(shared.clone(), id.clone(), 1, out, child);
-            eprintln!("case {n}: read in {:?}", t.elapsed());
-            assert_eq!(shared.lock().unwrap().sessions[&id].summary()["ended"], ended, "case {n}");
-        }
-    }
-
-    // A delete refused for the process a previous host started for the session, still finishing its turn, says so
-    // instead of "Open in a terminal". That process runs in the session's own agent scope, and the holder here is a
-    // child of the test, in the test's scope: the leftover half runs only where the test runs in an agent-host scope
-    // (from Praxis); from a terminal only the terminal half does.
-    #[test]
-    fn a_previous_hosts_turn_is_not_called_a_terminal() {
-        let home = scratch_home();
-        let past: Past = Arc::new(Mutex::new(History::default()));
-        let mut cases = vec![("4a0f1c2e-0000-4000-8000-00000000d005".to_string(), "Open in a terminal")];
-        if let Some(short) = own_scope() {
-            cases.push((format!("{short}-0000-4000-8000-00000000d005"), "Still finishing a turn from before the background service restarted"));
-        }
-        for (id, said) in cases {
-            let mut child = Command::new("sleep").arg("30").spawn().unwrap();
-            hold(&home, &id, child.id());
-            let shared: Shared = Arc::new(Mutex::new(Host::default()));
-            let r = delete(&shared, &past, &json!({"op": "delete", "id": id}));
-            let _ = child.kill();
-            let _ = child.wait();
-            assert_eq!(r.unwrap_err(), said);
-        }
-    }
-
-    // The first 8 characters of the agent-host scope the test runs in (a session id's that names it), if it runs in one.
-    fn own_scope() -> Option<String> {
-        let cgroup = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-        cgroup.trim().rsplit('/').next().and_then(|u| u.strip_prefix("agent-")).and_then(|u| u.get(..8))
-            .filter(|s| s.chars().all(|c| c.is_ascii_hexdigit())).map(str::to_string)
-    }
-
-    // A delete with stop ends the turn a previous host's process is finishing, with TERM as Praxis's Stop does, waits for
-    // it and goes on; a terminal's process it never ends. The leftover half runs only where the test runs in an
-    // agent-host scope, as above.
-    #[test]
-    fn a_delete_with_stop_ends_a_previous_hosts_turn() {
-        use std::os::unix::process::ExitStatusExt;
-        let home = scratch_home();
-        let past: Past = Arc::new(Mutex::new(History::default()));
-        let shared: Shared = Arc::new(Mutex::new(Host::default()));
-        let id = "4a0f1c2e-0000-4000-8000-00000000d006";
-        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
-        hold(&home, id, child.id());
-        let r = delete(&shared, &past, &json!({"op": "delete", "id": id, "stop": true}));
-        let alive = child.try_wait().unwrap().is_none();
-        let _ = child.kill();
-        let _ = child.wait();
-        assert_eq!((r.unwrap_err().as_str(), alive), ("Open in a terminal", true), "a terminal's process is left running");
-        let Some(short) = own_scope() else { return };
-        let id = format!("{short}-0000-4000-8000-00000000d006");
-        let mut child = Command::new("sleep").arg("5").spawn().unwrap();
-        hold(&home, &id, child.id());
-        // reaped once it ends, as systemd reaps the previous host's process
-        let waited = thread::spawn(move || child.wait().unwrap());
-        let r = delete(&shared, &past, &json!({"op": "delete", "id": id, "stop": true}));
-        let status = waited.join().unwrap();
-        assert_eq!(r.unwrap_err(), format!("no transcript for {id}"), "past the turn, the delete goes on (to a transcript this test has not)");
-        assert_eq!(status.signal(), Some(15), "the turn is ended by TERM");
-    }
-
-    #[test]
-    fn the_hosts_own_process_is_not_a_terminal() {
-        let home = scratch_home();
-        let id = "4a0f1c2e-0000-4000-8000-00000000d002";
-        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
-        hold(&home, id, child.id());
-        // the host's own child, or what it started
-        assert_eq!(history::holder_outside(id, child.id()), None);
-        assert_eq!(history::holder_outside(id, process::id()), None);
-        // with no process of the host's own, or another's, it is a terminal
-        assert_eq!(history::holder_outside(id, 0), Some(child.id()));
-        assert_eq!(history::holder_outside(id, child.id() + 1), Some(child.id()));
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-
-    // Stopping a turn that waits on a permission card refuses the card, so a follow-up sent instead of an
-    // answer does not leave it standing.
-    #[test]
-    fn an_interrupt_refuses_the_cards_it_stops() {
-        let home = scratch_home();
-        let id = "4a0f1c2e-0000-4000-8000-00000000d003";
-        let shared: Shared = Arc::new(Mutex::new(Host::default()));
-        let (tx, rx) = channel::<String>();
-        let mut h = shared.lock().unwrap();
-        let mut s = Session::new(id, home.to_str().unwrap(), "claude");
-        s.to_child = Some(tx);
-        s.state = "waiting";
-        s.pending.push(json!({"request": "r1", "tool": "Bash", "input": {}}));
-        h.sessions.insert(id.into(), s);
-        handle(&shared, &mut h, 0, &json!({"op": "interrupt", "id": id}), None).unwrap();
-        assert!(h.sessions[id].pending.is_empty(), "the card is still pending after an interrupt");
-        assert_eq!(h.sessions[id].state, "working");
-        let sent: Vec<Value> = rx.try_iter().map(|l| serde_json::from_str(&l).unwrap()).collect();
-        assert_eq!(sent[0]["response"]["request_id"], "r1");
-        assert_eq!(sent[0]["response"]["response"]["behavior"], "deny");
-        assert_eq!(sent[0]["response"]["response"]["interrupt"], true);
-        assert_eq!(sent[1]["request"]["subtype"], "interrupt");
-    }
-
-    // A session another process has open (here a stand-in with its ~/.claude/sessions record) is not started a second
-    // time, by a start or by a message to a session the host has closed. The account is one that does not exist, so
-    // that nothing past the check (the old code) can start a real claude: it fails on the account instead.
-    #[test]
-    fn a_session_another_process_holds_is_not_started_again() {
-        let home = scratch_home();
-        let id = "4a0f1c2e-0000-4000-8000-00000000d006";
-        let mut other = Command::new("sleep").arg("30").spawn().unwrap();
-        hold(&home, id, other.id());
-        let shared: Shared = Arc::new(Mutex::new(Host::default()));
-        let mut h = shared.lock().unwrap();
-        let req = json!({"op": "start", "cwd": home.to_str().unwrap(), "resume": id, "account": "claude-none"});
-        let held = format!("Another Claude Code process (pid {}) has this session open. Send again once it has closed.", other.id());
-        assert_eq!(start(&shared, &mut h, &req, "claude").unwrap_err(), held);
-        assert!(h.sessions.is_empty(), "the refused start left a session in the list");
-        let mut s = Session::new(id, home.to_str().unwrap(), "claude");
-        (s.used, s.account) = (true, Some("claude-none".into()));
-        h.sessions.insert(id.into(), s);
-        assert_eq!(send_message(&shared, &mut h, id, "hi", &[], &[]).unwrap_err(), held);
-        let _ = other.kill();
-        let _ = other.wait();
-        // once it has gone the start goes on, here to the missing account
-        h.sessions.clear();
-        assert_eq!(start(&shared, &mut h, &req, "claude").unwrap_err(), "no such claude account: claude-none");
-    }
-
-    // Claude Code 2.1.322's rate_limit_event, and the reply a stopped turn ends on as this machine's transcripts have
-    // it: the session's state says limited, with the reset in unix seconds, until the limit lifts.
-    #[test]
-    fn a_usage_limit_is_in_the_sessions_state_until_it_lifts() {
-        let home = scratch_home();
-        let id = "4a0f1c2e-0000-4000-8000-00000000d004";
-        let mut h = Host::default();
-        h.sessions.insert(id.into(), Session::new(id, home.to_str().unwrap(), "claude"));
-        let at = now_ms() / 1000 + 3600;
-        let event = |status: &str, at: u64, overage: bool| json!({"type": "rate_limit_event", "uuid": "u", "session_id": id,
-            "rate_limit_info": {"status": status, "resetsAt": at, "rateLimitType": "five_hour", "overageStatus": "rejected",
-                                "overageDisabledReason": "out_of_credits", "isUsingOverage": overage}});
-        let limited = |h: &Host| h.sessions[id].summary().get("limited").cloned();
-        relay(&mut h, id, 0, event("rejected", at, false), None);
-        assert_eq!(limited(&h), Some(json!({"resetsAt": at})));
-        relay(&mut h, id, 0, json!({"type": "result", "subtype": "success", "is_error": true, "api_error": "usage_limit_reached"}), None);
-        assert_eq!(limited(&h), Some(json!({"resetsAt": at})), "the turn it stopped ended");
-        relay(&mut h, id, 0, event("allowed", at, false), None);
-        assert_eq!(limited(&h), None, "allowed again");
-        relay(&mut h, id, 0, json!({"type": "assistant", "parent_tool_use_id": null, "session_id": id, "error": "rate_limit",
-            "message": {"role": "assistant", "content": [{"type": "text", "text": "You've hit your session limit · resets 7:40am (Europe/Stockholm)"}]},
-            "api_error": "usage_limit_reached", "api_error_params": {"rate_limit_info": {"status": "rejected", "resetsAt": at, "isUsingOverage": false}}}), None);
-        assert_eq!(limited(&h), Some(json!({"resetsAt": at})), "the stopped reply with no event before it");
-        relay(&mut h, id, 0, json!({"type": "result", "subtype": "success", "is_error": false}), None);
-        assert_eq!(limited(&h), None, "a turn that ended well");
-        relay(&mut h, id, 0, event("rejected", at, true), None);
-        assert_eq!(limited(&h), None, "a turn on paid extra usage goes on");
-        relay(&mut h, id, 0, event("rejected", now_ms() / 1000 - 1, false), None);
-        assert_eq!(limited(&h), None, "its reset time has passed");
-        relay(&mut h, id, 0, event("rejected", at, false), None);
-        h.sessions.get_mut(id).unwrap().account = Some("claude-work".into());
-        assert_eq!(limited(&h), None, "another account");
-    }
-
-    #[test]
-    fn a_lifted_limit_is_let_go() {
-        let home = scratch_home();
-        let id = "4a0f1c2e-0000-4000-8000-00000000d005";
-        let mut h = Host::default();
-        let mut s = Session::new(id, home.to_str().unwrap(), "claude");
-        s.limited = Some((now_ms() / 1000 + 3600, "claude-personal".into()));
-        h.sessions.insert(id.into(), s);
-        lift_limits(&mut h);
-        assert!(h.sessions[id].limited.is_some(), "it holds");
-        h.sessions.get_mut(id).unwrap().limited.as_mut().unwrap().0 = now_ms() / 1000 - 1;
-        lift_limits(&mut h);
-        assert!(h.sessions[id].limited.is_none(), "its reset time has passed");
     }
 }

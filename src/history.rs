@@ -7,10 +7,10 @@
 
 #[path = "sources.rs"]
 mod sources;
-pub use sources::{holder_outside, in_session_scope, made_load, made_store, rename_offline, sweep_made, terminal_holder, tool_of, trash_session};
+pub use sources::{made_load, made_store, rename_offline, sweep_made, terminal_holder, tool_of, trash_session};
 
 use base64::Engine;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::hash::{Hash, Hasher};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub struct Entry {
     id: String,
@@ -40,12 +40,8 @@ pub struct Entry {
     seen: Vec<String>, // the files it changed, the most recently changed last
     add: u64,
     del: u64,
-    open: Vec<Value>, // edits read before their result: counted once it is read, unless it says they failed
-    place: Option<Place>, // worked out by placed() when id or cwd change, and again after PLACE_AGE
+    place: Option<Place>, // worked out by placed() when id or cwd change
 }
-
-// A folder removed, or made a repository, since its row was placed shows within this.
-const PLACE_AGE: Duration = Duration::from_secs(60);
 
 // What a row shows about where a session ran, for the id and cwd it was worked out for.
 struct Place {
@@ -55,7 +51,6 @@ struct Place {
     local: bool,
     root: String,
     resume: String,
-    at: Instant,
 }
 
 impl Entry {
@@ -67,19 +62,18 @@ impl Entry {
         };
         Entry { id, tool, path: path.into(), cwd: String::new(), title: String::new(), custom: false,
                 prompt: String::new(), last_prompt: String::new(), started: 0, updated: 0, bytes: 0, offset: 0,
-                entry: String::new(), parent: String::new(), reply: String::new(), seen: Vec::new(), add: 0, del: 0, open: Vec::new(),
-                place: None }
+                entry: String::new(), parent: String::new(), reply: String::new(), seen: Vec::new(), add: 0, del: 0, place: None }
     }
 
     fn placed(&mut self) {
-        if self.place.as_ref().is_some_and(|p| p.id == self.id && p.cwd == self.cwd && p.at.elapsed() < PLACE_AGE) {
+        if self.place.as_ref().is_some_and(|p| p.id == self.id && p.cwd == self.cwd) {
             return;
         }
         let shown = local_cwd(&self.cwd);
         let local = !shown.is_empty() && Path::new(&shown).is_dir();
         let root = if local { repo_root(&shown) } else { String::new() };
         let resume = resume_command(self.tool, &self.id, if local { &shown } else { "" });
-        self.place = Some(Place { id: self.id.clone(), cwd: self.cwd.clone(), shown, local, root, resume, at: Instant::now() });
+        self.place = Some(Place { id: self.id.clone(), cwd: self.cwd.clone(), shown, local, root, resume });
     }
 
     // A protocol 4 row; `full` (protocol 5) adds files, lastReply, resume, repo, root and local.
@@ -130,17 +124,20 @@ fn resume_command(tool: &str, id: &str, cwd: &str) -> String {
 // The nearest folder at or above `cwd` that holds a git repository, or "". An empty `.git` folder
 // (agents leave them in /tmp and $HOME) is not one: a repository has a HEAD, a worktree a `.git` file.
 fn repo_root(cwd: &str) -> String {
-    Path::new(cwd).ancestors().find(|p| { let g = p.join(".git"); g.is_file() || g.join("HEAD").exists() }).map_or(String::new(), |p| p.to_string_lossy().into_owned())
+    static ROOTS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    let cache = ROOTS.get_or_init(Default::default);
+    if let Some(r) = cache.lock().unwrap().get(cwd) {
+        return r.clone();
+    }
+    let root = Path::new(cwd).ancestors().find(|p| { let g = p.join(".git"); g.is_file() || g.join("HEAD").exists() }).map_or(String::new(), |p| p.to_string_lossy().into_owned());
+    cache.lock().unwrap().insert(cwd.to_string(), root.clone());
+    root
 }
 
 // The words and edits a scan keeps from items, in the order the conversation had them. `prompts`:
 // also what you asked (Claude Code and Codex rollouts have lines of their own for that).
 fn absorb(e: &mut Entry, items: &[Value], prompts: bool) {
     for it in items {
-        // a refused or failed edit changed nothing, as changes() counts
-        if it["error"] == true {
-            continue;
-        }
         for f in it["files"].as_array().into_iter().flatten() {
             let p = f["path"].as_str().unwrap_or("").to_string();
             e.seen.retain(|x| *x != p);
@@ -186,29 +183,6 @@ fn forget(e: &mut Entry) {
     e.seen.clear();
     e.add = 0;
     e.del = 0;
-    e.open.clear();
-}
-
-// absorb() for a scan that reads on from where it stopped: an edit whose result is not in these items waits in
-// `open` for settle(), as the result is a line of its own that may come in a later scan.
-fn absorb_edits(e: &mut Entry, items: Vec<Value>) {
-    for it in items {
-        if it["files"].is_array() && it.get("result").is_none() {
-            e.open.push(json!({"id": it["id"], "files": it["files"]}));
-        } else {
-            absorb(e, &[it], false);
-        }
-    }
-}
-
-// The result of edit `id`, read: it counts unless it failed.
-fn settle(e: &mut Entry, id: &str, failed: bool) {
-    if let Some(i) = e.open.iter().position(|o| o["id"] == id) {
-        let it = e.open.remove(i);
-        if !failed {
-            absorb(e, &[it], false);
-        }
-    }
 }
 
 #[derive(Default)]
@@ -226,9 +200,7 @@ fn index_file() -> PathBuf {
 }
 // An index written with fewer fields than this host keeps is read again from the start.
 // 3: the words for search are kept beside it (said_of); a version 2 index is read again so they are written
-// 4: Codex edits of lines that start "--" or "++" counted (23aebbe, shipped in 0.1.7 without a new version), refused
-// and failed edits left out and kept open until their result (open), a first prompt found past injected context
-const INDEX_VERSION: u64 = 4;
+const INDEX_VERSION: u64 = 3;
 
 // ~/.cache/agent-host, or AGENT_HOST_CACHE (tests)
 pub(crate) fn cache_dir() -> PathBuf {
@@ -239,7 +211,7 @@ impl Entry {
         json!({"id": self.id, "tool": self.tool, "path": self.path, "cwd": self.cwd, "title": self.title, "custom": self.custom,
                "prompt": self.prompt, "lastPrompt": self.last_prompt, "started": self.started, "updated": self.updated,
                "bytes": self.bytes, "offset": self.offset, "entry": self.entry, "parent": self.parent,
-               "reply": self.reply, "seen": self.seen, "add": self.add, "del": self.del, "open": self.open})
+               "reply": self.reply, "seen": self.seen, "add": self.add, "del": self.del})
     }
     fn restored(v: &Value) -> Option<Self> {
         let tool = match v["tool"].as_str()? { "claude" => "claude", "codex" => "codex", "pi" => "pi", "opencode" => "opencode", _ => return None };
@@ -250,7 +222,7 @@ impl Entry {
                      started: num("started"), updated: num("updated"), bytes: num("bytes"), offset: num("offset"),
                      entry: text("entry"), parent: text("parent"), reply: text("reply"),
                      seen: v["seen"].as_array().into_iter().flatten().filter_map(|s| s.as_str().map(str::to_string)).collect(),
-                     add: num("add"), del: num("del"), open: v["open"].as_array().cloned().unwrap_or_default(), place: None })
+                     add: num("add"), del: num("del"), place: None })
     }
 }
 
@@ -487,7 +459,7 @@ fn scan(e: &mut Entry) {
             // on the branch that ends the conversation, as changes() counts them
             if rewound {
                 forget(e);
-                absorb_edits(e, transcript_from(&path, "claude", 0, false).0);
+                absorb(e, &transcript_from(&path, "claude", 0, false).0, false);
                 // the words of the turns it went back over go too
                 let mut all = String::new();
                 lines(&path, 0, |line| said_of(line, "claude", false, &mut all));
@@ -548,10 +520,7 @@ fn claude_meta(e: &mut Entry, line: &[u8], words: &mut Vec<u8>) {
             e.started = parse_ts(v["timestamp"].as_str().unwrap_or(""));
         }
         if e.prompt.is_empty() && v["type"] == "user" && v["isMeta"] != true && v["isSidechain"] != true {
-            // the first block that is something typed: an IDE's open file or a system reminder may come before it
-            let c = &v["message"]["content"];
-            let blocks = c.as_str().into_iter().chain(c.as_array().into_iter().flatten().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()));
-            if let Some(t) = blocks.map(said).find_map(|s| if let Said::Text(t) = s { Some(t) } else { None }) {
+            if let Some(Said::Text(t)) = first_text(&v["message"]["content"]).map(|t| said(&t)) {
                 e.prompt = clip(&t, 200);
             }
         }
@@ -578,14 +547,7 @@ fn claude_meta(e: &mut Entry, line: &[u8], words: &mut Vec<u8>) {
                 if let Ok(v) = serde_json::from_slice::<Value>(line) {
                     let mut items = Vec::new();
                     claude_item(&v, &mut items, &mut HashMap::new(), false);
-                    absorb_edits(e, items);
-                }
-            }
-        } else if !e.open.is_empty() && contains(line, br#""type":"tool_result""#) {
-            let Ok(v) = serde_json::from_slice::<Value>(line) else { return };
-            if v["type"] == "user" {
-                for b in v["message"]["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "tool_result") {
-                    settle(e, b["tool_use_id"].as_str().unwrap_or(""), b["is_error"] == true);
+                    absorb(e, &items, false);
                 }
             }
         }
@@ -625,15 +587,7 @@ fn codex_meta(e: &mut Entry, line: &[u8], v2: bool, last: &mut Vec<u8>) {
         if let Ok(v) = serde_json::from_slice::<Value>(line) {
             let mut items = Vec::new();
             codex_line(&v, v2, &mut items, &mut HashMap::new(), false);
-            // a v2 FileChange item is a finished edit; a patch's output is a line of its own
-            if v2 { absorb(e, &items, v2) } else { absorb_edits(e, items) }
-        }
-        return;
-    }
-    if !v2 && !e.open.is_empty() && contains(head, br#""type":"response_item""#) && contains(start, br#"_call_output""#) {
-        if let Ok(v) = serde_json::from_slice::<Value>(line) {
-            let p = &v["payload"];
-            settle(e, p["call_id"].as_str().unwrap_or(""), codex_exit_failed(&p["output"]));
+            absorb(e, &items, v2);
         }
         return;
     }
@@ -693,31 +647,6 @@ fn clip(s: &str, n: usize) -> String {
         Some((i, _)) => format!("{}…", &s[..i]),
         None => s.to_string(),
     }
-}
-
-// The text of an edit for the diff view, cut to whole lines: no "…" glued to a last line that looks like the
-// file's own, and the number of lines left out (one at least, for a single long line), for the view to say.
-fn clip_lines(s: &str, n: usize) -> (String, usize) {
-    let Some((i, _)) = s.char_indices().nth(n) else { return (s.to_string(), 0) };
-    let kept = match s[..i].rfind('\n') {
-        Some(nl) if !s[i..].starts_with('\n') => &s[..nl],
-        _ => &s[..i],
-    };
-    (kept.to_string(), (s.lines().count() - kept.lines().count()).max(1))
-}
-
-// A tool result is cut in the middle: a failing build or test says why at its end, so the head and the tail stay
-// (the tail the larger part) and a line between says how much is left out.
-fn clip_result(s: &str, n: usize) -> String {
-    let total = s.chars().count();
-    if total <= n {
-        return s.to_string();
-    }
-    let head = n / 3;
-    let tail = n - head;
-    let h = s.char_indices().nth(head).map_or(s.len(), |(i, _)| i);
-    let t = s.char_indices().nth(total - tail).map_or(s.len(), |(i, _)| i);
-    format!("{}\n… {} characters left out …\n{}", &s[..h], total - head - tail, &s[t..])
 }
 
 fn first_text(content: &Value) -> Option<String> {
@@ -782,7 +711,7 @@ pub fn parse_ts(s: &str) -> u64 {
         return 0;
     }
     let (y, m, d) = (n(0, 4), n(5, 2), n(8, 2));
-    let ms = if s.as_bytes().get(19) == Some(&b'.') { n(20, 3) } else { 0 };
+    let ms = if s.as_bytes()[19] == b'.' { n(20, 3) } else { 0 };
     // days from the civil date (Howard Hinnant's algorithm)
     let y2 = if m <= 2 { y - 1 } else { y };
     let era = y2.div_euclid(400);
@@ -1336,24 +1265,11 @@ fn result_text(c: &Value) -> String {
     c.as_array().map(|a| a.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n")).unwrap_or_default()
 }
 
-// Claude Code's result for a Write over a file that was there ("The file <path> has been updated successfully."); a new
-// file's is "File created successfully at: <path>".
-fn overwrote(result: &str) -> bool {
-    result.starts_with("The file ") && result.contains(" has been updated")
-}
-
 fn attach(items: &mut Vec<Value>, calls: &HashMap<String, usize>, id: &str, content: &Value, error: bool, media: bool) {
-    let text = result_text(content);
-    let result = clip_result(text.trim(), 400);
+    let result = clip(result_text(content).trim(), 400);
     let pics = if media { images(content) } else { Vec::new() };
     match calls.get(id) {
         Some(&i) => {
-            // a Write over a file that was there is an edit of it, not a new file
-            if !error && items[i]["tool"] == "Write" && overwrote(&text) {
-                for f in items[i]["files"].as_array_mut().into_iter().flatten() {
-                    f["kind"] = json!("edit");
-                }
-            }
             items[i]["result"] = Value::String(result);
             items[i]["error"] = Value::Bool(error);
             if !pics.is_empty() {
@@ -1558,32 +1474,6 @@ fn is_narration(sig: &str) -> bool {
     field(&raw, 2).and_then(|f| field(f, 1)).and_then(|f| field(f, 8)) == Some(b"narration".as_slice())
 }
 
-// A command's exit status in a rollout without item events, from the lines Codex puts before the output: "Exit
-// code: N" (shell), "Process exited with code N" after "Chunk ID:" and "Wall time:" (exec_command), or JSON whose
-// metadata holds exit_code. A patch Codex could not apply, a command that could not start and one the person
-// stopped say so in those lines instead. Anything else (no command, no status) did not fail.
-fn codex_exit_failed(output: &Value) -> bool {
-    const HEAD: [&str; 3] = ["Chunk ID:", "Wall time", "Original token count:"];
-    const FAILED: [&str; 3] = ["apply_patch verification failed", "execution error:", "aborted by user"];
-    let Some(text) = output.as_str() else { return false };
-    let text = text.trim_start();
-    if text.starts_with('{') {
-        return serde_json::from_str::<Value>(text).is_ok_and(|j| j["metadata"]["exit_code"].as_i64().is_some_and(|n| n != 0));
-    }
-    for l in text.lines() {
-        if let Some(rest) = l.strip_prefix("Exit code:").or_else(|| l.strip_prefix("Process exited with code")) {
-            return rest.trim_start().split(|c: char| !(c.is_ascii_digit() || c == '-')).next().and_then(|n| n.parse::<i64>().ok()).is_some_and(|n| n != 0);
-        }
-        if FAILED.iter().any(|f| l.starts_with(f)) {
-            return true;
-        }
-        if !HEAD.iter().any(|h| l.starts_with(h)) {
-            break;
-        }
-    }
-    false
-}
-
 fn codex_item(v: &Value, items: &mut Vec<Value>, calls: &mut HashMap<String, usize>, media: bool) {
     let ts = parse_ts(v["timestamp"].as_str().unwrap_or(""));
     let p = &v["payload"];
@@ -1620,7 +1510,7 @@ fn codex_item(v: &Value, items: &mut Vec<Value>, calls: &mut HashMap<String, usi
             }
         }
         "function_call_output" | "custom_tool_call_output" => {
-            attach(items, calls, p["call_id"].as_str().unwrap_or(""), &p["output"], codex_exit_failed(&p["output"]), media);
+            attach(items, calls, p["call_id"].as_str().unwrap_or(""), &p["output"], false, media);
         }
         _ => {}
     }
@@ -1698,7 +1588,7 @@ fn codex_v2_item(v: &Value, items: &mut Vec<Value>, calls: &mut HashMap<String, 
         }
         "CommandExecution" => {
             let mut t = tool_item("Bash", &json!({"command": command_text(&it["command"])}), ts);
-            t["result"] = Value::String(clip_result(it["aggregated_output"].as_str().unwrap_or("").trim(), 400));
+            t["result"] = Value::String(clip(it["aggregated_output"].as_str().unwrap_or("").trim(), 400));
             t["error"] = Value::Bool(it["exit_code"].as_i64().is_some_and(|c| c != 0) || it["status"] == "failed");
             tool(items, t);
         }
@@ -1721,26 +1611,22 @@ fn codex_v2_item(v: &Value, items: &mut Vec<Value>, calls: &mut HashMap<String, 
                     _ => {
                         adds = false;
                         patch += &format!("*** Update File: {path}\n");
-                        // the "---"/"+++" file header comes before the first hunk; after it, a line that starts so is content
-                        let mut hunks = false;
-                        c["unified_diff"].as_str().unwrap_or("").lines().filter(|l| {
-                            hunks |= l.starts_with("@@");
-                            hunks || !(l.starts_with("+++") || l.starts_with("---"))
-                        }).map(|l| format!("{l}\n")).collect::<String>()
+                        c["unified_diff"].as_str().unwrap_or("").lines().filter(|l| !l.starts_with("+++") && !l.starts_with("---"))
+                            .map(|l| format!("{l}\n")).collect::<String>()
                     }
                 };
                 patch += &body;
             }
             let mut t = tool_item("apply_patch", &json!({"input": patch}), ts);
             t["tool"] = json!(if adds { "Write" } else { "Edit" });
-            t["result"] = Value::String(clip_result(it["stdout"].as_str().unwrap_or("").trim(), 400));
+            t["result"] = Value::String(clip(it["stdout"].as_str().unwrap_or("").trim(), 400));
             t["error"] = Value::Bool(it["status"] == "failed");
             tool(items, t);
         }
         "McpToolCall" => {
             let name = format!("mcp__{}__{}", it["server"].as_str().unwrap_or(""), it["tool"].as_str().unwrap_or(""));
             let mut t = tool_item(&name, &it["arguments"], ts);
-            t["result"] = Value::String(clip_result(result_text(&it["result"]["content"]).trim(), 400));
+            t["result"] = Value::String(clip(result_text(&it["result"]["content"]).trim(), 400));
             t["error"] = Value::Bool(it["status"] == "failed");
             tool(items, t);
         }
@@ -1751,49 +1637,6 @@ fn codex_v2_item(v: &Value, items: &mut Vec<Value>, calls: &mut HashMap<String, 
         }
         _ => {}
     }
-}
-
-// A workflow's row: the saved workflow's name, else what its script's `meta` says it does (its description, else its
-// name), so the row reads "Review changed files…" instead of the script's first line.
-fn workflow_label(input: &Value) -> String {
-    if let Some(n) = input["name"].as_str().filter(|n| !n.trim().is_empty()) {
-        return n.trim().to_string();
-    }
-    let script = input["script"].as_str().unwrap_or("");
-    let meta = script.find("meta").map_or("", |i| &script[i..]);
-    for key in ["description", "name"] {
-        if let Some(v) = quoted_after(meta, key) {
-            return v;
-        }
-    }
-    "A workflow".to_string()
-}
-
-// The quoted string after `key:` in a JS object literal ('…', "…" or `…`), when there is one.
-fn quoted_after(text: &str, key: &str) -> Option<String> {
-    let mut from = 0;
-    while let Some(i) = text[from..].find(key) {
-        let at = from + i;
-        from = at + key.len();
-        let before = text[..at].chars().last();
-        if before.map_or(false, |c| c.is_alphanumeric() || c == '_') {
-            continue;
-        }
-        let rest = text[from..].trim_start();
-        let Some(rest) = rest.strip_prefix(':') else { continue };
-        let rest = rest.trim_start();
-        let q = rest.chars().next()?;
-        if !matches!(q, '\'' | '"' | '`') {
-            continue;
-        }
-        let body = &rest[1..];
-        let end = body.find(q)?;
-        let v = body[..end].trim();
-        if !v.is_empty() {
-            return Some(v.to_string());
-        }
-    }
-    None
 }
 
 fn tool_item(name: &str, input: &Value, ts: u64) -> Value {
@@ -1810,16 +1653,13 @@ fn tool_item(name: &str, input: &Value, ts: u64) -> Value {
         "Agent" | "Task" => s("description"),
         "Skill" => s("skill"),
         "AskUserQuestion" => input["questions"][0]["question"].as_str().unwrap_or("").to_string(),
-        // shell_command (Codex's own shell tool) has its command as a string, which may run over several lines
-        "exec_command" | "shell" | "shell_command" => input["cmd"].as_str().or(input["command"].as_str()).map(str::to_string)
+        "exec_command" | "shell" => input["cmd"].as_str().map(str::to_string)
             .or_else(|| input["command"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")))
             .unwrap_or_default(),
         "apply_patch" => patch_files(&s("input")).iter().map(|f| short(f.0.clone())).collect::<Vec<_>>().join(", "),
-        "Workflow" => workflow_label(input),
-        // an unknown tool: only a field that names what it does. The first string of an object is an id or a flag as
-        // often as words, and a script or other multi-line value is code ("export const meta = {" says nothing)
-        _ => ["command", "cmd", "path", "file_path", "url", "query", "pattern", "description", "title", "name", "prompt"].iter()
-                .find_map(|k| input[*k].as_str().filter(|v| !v.trim().is_empty() && !v.contains('\n')))
+        _ => ["command", "cmd", "path", "file_path", "url", "query", "pattern", "description"].iter()
+                .find_map(|k| input[*k].as_str())
+                .or_else(|| input.as_object().and_then(|o: &Map<String, Value>| o.values().find_map(Value::as_str)))
                 .unwrap_or("").to_string(),
     };
     let first = summary.lines().next().unwrap_or("").to_string();
@@ -1848,7 +1688,8 @@ fn tool_item(name: &str, input: &Value, ts: u64) -> Value {
         "Edit" => {
             let (a, d) = changed(&s("old_string"), &s("new_string"));
             set(vec![(s("file_path"), a, d, "edit")]);
-            diff_text(&mut item, Some(&s("old_string")), &s("new_string"));
+            item["old"] = Value::String(clip(&s("old_string"), 3000));
+            item["new"] = Value::String(clip(&s("new_string"), 3000));
         }
         "MultiEdit" => {
             let edits = input["edits"].as_array().cloned().unwrap_or_default();
@@ -1858,11 +1699,12 @@ fn tool_item(name: &str, input: &Value, ts: u64) -> Value {
             });
             set(vec![(s("file_path"), a, d, "edit")]);
             let join = |k: &str| edits.iter().filter_map(|e| e[k].as_str()).collect::<Vec<_>>().join("\n⋯\n");
-            diff_text(&mut item, Some(&join("old_string")), &join("new_string"));
+            item["old"] = Value::String(clip(&join("old_string"), 3000));
+            item["new"] = Value::String(clip(&join("new_string"), 3000));
         }
         "Write" => {
             set(vec![(s("file_path"), s("content").lines().count(), 0, "write")]);
-            diff_text(&mut item, None, &s("content"));
+            item["new"] = Value::String(clip(&s("content"), 3000));
         }
         "NotebookEdit" => set(vec![(s("notebook_path"), s("new_source").lines().count(), 0, "edit")]),
         "AskUserQuestion" => {
@@ -1876,29 +1718,11 @@ fn tool_item(name: &str, input: &Value, ts: u64) -> Value {
         "apply_patch" => {
             let patch = s("input");
             set(patch_files(&patch).into_iter().map(|(p, a, d, k)| (p, a, d, k)).collect());
-            let (text, cut) = clip_lines(&patch, 6000);
-            item["patch"] = Value::String(text);
-            if cut > 0 {
-                item["cut"] = json!(cut);
-            }
+            item["patch"] = Value::String(clip(&patch, 6000));
         }
         _ => {}
     }
     item
-}
-
-// The text on both sides of an edit, cut to 3000 characters; `cut` (only when something is left out) is how
-// many lines the longer side lost.
-fn diff_text(item: &mut Value, old: Option<&str>, new: &str) {
-    let (old, a) = old.map_or((None, 0), |o| { let (t, n) = clip_lines(o, 3000); (Some(t), n) });
-    let (new, b) = clip_lines(new, 3000);
-    if let Some(old) = old {
-        item["old"] = Value::String(old);
-    }
-    item["new"] = Value::String(new);
-    if a.max(b) > 0 {
-        item["cut"] = json!(a.max(b));
-    }
 }
 
 // Lines added and removed going from `old` to `new`, not counting what both share at the
@@ -1928,10 +1752,9 @@ fn patch_files(patch: &str) -> Vec<(String, usize, usize, &'static str)> {
         } else if let Some(p) = l.strip_prefix("*** Delete File: ") {
             out.push((p.trim().to_string(), 0, 0, "delete"));
         } else if let Some(f) = out.last_mut() {
-            // an apply_patch has no "---"/"+++" file header, so these start a line of content too
-            if l.starts_with('+') {
+            if l.starts_with('+') && !l.starts_with("+++") {
                 f.1 += 1;
-            } else if l.starts_with('-') {
+            } else if l.starts_with('-') && !l.starts_with("---") {
                 f.2 += 1;
             }
         }
@@ -1950,15 +1773,14 @@ pub fn changes(path: &Path, tool: &str, before: Option<&str>) -> Value {
     let cache = CHANGES.get_or_init(Default::default);
     let cacheable = before.is_none() && matches!(tool, "claude" | "codex");
     let size = fs::metadata(path).map_or(0, |m| m.len());
-    let (mut at, mut files, mut made, mut open) = match cache.lock().unwrap().get(path) {
-        Some((at, files, made, open)) if cacheable && *at <= size => (*at, files.clone(), made.clone(), open.clone()),
-        _ => (0, Vec::new(), Vec::new(), Vec::new()),
+    let (mut at, mut files, mut made) = match cache.lock().unwrap().get(path) {
+        Some((at, files, made)) if cacheable && *at <= size => (*at, files.clone(), made.clone()),
+        _ => (0, Vec::new(), Vec::new()),
     };
     if at > 0 && tool == "claude" && rewind_after(path, at) {
         at = 0;
         files.clear();
         made.clear();
-        open.clear();
     }
     let from = at;
     let (items, end) = transcript_from(path, tool, at, false);
@@ -1966,60 +1788,15 @@ pub fn changes(path: &Path, tool: &str, before: Option<&str>) -> Value {
         if before.is_some() && item["rec"].as_str() == before {
             break;
         }
-        // An edit the agent was refused or that failed changed nothing. One counted before its result was
-        // written (`open`) is taken back when the result, read later, says it failed; a Write's that it updated a
-        // file that was there is an edit, not a file made.
-        if item["kind"] == "result" {
-            let id = item["id"].as_str().unwrap_or("");
-            if let Some(i) = open.iter().position(|(o, _, _)| o == id) {
-                let (_, edited, ts) = open.remove(i);
-                if item["error"] == true {
-                    for f in edited.as_array().into_iter().flatten() {
-                        let p = f["path"].as_str().unwrap_or("");
-                        if let Some(i) = files.iter().position(|x| x["path"] == p) {
-                            let x = &mut files[i];
-                            for k in ["add", "del"] {
-                                x[k] = json!(x[k].as_u64().unwrap_or(0).saturating_sub(f[k].as_u64().unwrap_or(0)));
-                            }
-                            x["edits"] = json!(x["edits"].as_u64().unwrap_or(0).saturating_sub(1));
-                            if x["edits"] == 0 {
-                                files.remove(i);
-                            }
-                        }
-                        if f["kind"] == "write" {
-                            made.retain(|m| !(m["path"] == p && m["at"] == ts));
-                        }
-                    }
-                } else if overwrote(item["result"].as_str().unwrap_or("")) {
-                    for f in edited.as_array().into_iter().flatten().filter(|f| f["kind"] == "write") {
-                        let p = f["path"].as_str().unwrap_or("");
-                        made.retain(|m| !(m["path"] == p && m["at"] == ts));
-                        if f["new"] == true {
-                            if let Some(x) = files.iter_mut().find(|x| x["path"] == p) {
-                                x["created"] = json!(false);
-                            }
-                        }
-                    }
-                }
-            }
-            continue;
-        }
-        if item["error"] == true {
-            continue;
-        }
-        let ts = item["ts"].as_u64().unwrap_or(0);
-        // as counted, each file this call was the first to touch marked new (whose `created` it set)
-        let mut edited = item["files"].clone();
-        for (j, f) in item["files"].as_array().into_iter().flatten().enumerate() {
+        for f in item["files"].as_array().into_iter().flatten() {
             let p = f["path"].as_str().unwrap_or("");
             if f["kind"] == "write" {
-                made_at(&mut made, p, ts, "tool");
+                made_at(&mut made, p, item["ts"].as_u64().unwrap_or(0), "tool");
             }
             let at = match files.iter().position(|x| x["path"] == p) {
                 Some(i) => i,
                 None => {
                     files.push(json!({"path": p, "add": 0, "del": 0, "edits": 0, "created": f["kind"] == "write", "deleted": false}));
-                    edited[j]["new"] = json!(true);
                     files.len() - 1
                 }
             };
@@ -2028,9 +1805,6 @@ pub fn changes(path: &Path, tool: &str, before: Option<&str>) -> Value {
             x["del"] = json!(x["del"].as_u64().unwrap_or(0) + f["del"].as_u64().unwrap_or(0));
             x["edits"] = json!(x["edits"].as_u64().unwrap_or(0) + 1);
             x["deleted"] = json!(f["kind"] == "delete");
-        }
-        if item["files"].is_array() && item.get("result").is_none() {
-            open.push((item["id"].as_str().unwrap_or("").to_string(), edited, ts));
         }
     }
     // images Codex generated: saved_path on an image_generation_end event, savedPath on a v2
@@ -2049,7 +1823,7 @@ pub fn changes(path: &Path, tool: &str, before: Option<&str>) -> Value {
         });
     }
     if cacheable {
-        cache.lock().unwrap().insert(path.to_path_buf(), (end, files.clone(), made.clone(), open));
+        cache.lock().unwrap().insert(path.to_path_buf(), (end, files.clone(), made.clone()));
     }
     let add: u64 = files.iter().map(|f| f["add"].as_u64().unwrap_or(0)).sum();
     let del: u64 = files.iter().map(|f| f["del"].as_u64().unwrap_or(0)).sum();
@@ -2057,9 +1831,7 @@ pub fn changes(path: &Path, tool: &str, before: Option<&str>) -> Value {
     let repo = Path::new(&cwd).is_dir() && !repo_root(&cwd).is_empty();
     json!({"files": files, "add": add, "del": del, "repo": repo, "made": made_now(&made, &cwd)})
 }
-// per file: where the last read ended, the files changed, the files made, and the edits counted before their result
-// was written (call id, files, time)
-static CHANGES: OnceLock<Mutex<HashMap<PathBuf, (u64, Vec<Value>, Vec<Value>, Vec<(String, Value, u64)>)>>> = OnceLock::new();
+static CHANGES: OnceLock<Mutex<HashMap<PathBuf, (u64, Vec<Value>, Vec<Value>)>>> = OnceLock::new();
 
 fn made_at(made: &mut Vec<Value>, path: &str, at: u64, how: &str) {
     made.retain(|m| m["path"] != path);
@@ -2146,15 +1918,6 @@ fn word(s: &str) -> String {
 pub(crate) fn mtime_ms(p: &Path) -> u64 {
     fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
 }
-
-/// What changes whenever a session's transcript does: its file's length, or for an opencode session (a key into
-/// opencode's database, no file of its own) the write times of the database and its log.
-pub(crate) fn transcript_mark(path: &Path) -> (u64, u64) {
-    if sources::is_opencode_key(path) {
-        return sources::opencode_mark();
-    }
-    (fs::metadata(path).map_or(0, |m| m.len()), 0)
-}
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
@@ -2182,7 +1945,8 @@ fn scan_calls(path: &Path) -> Calls {
             return;
         }
         let Ok(v) = serde_json::from_slice::<Value>(line) else { return };
-        if v["isSidechain"] == true {
+        // only the conversation's own turns: a copy of a request (api-request-blob) repeats calls after their results
+        if v["isSidechain"] == true || !matches!(v["type"].as_str(), Some("user" | "assistant" | "attachment")) {
             return;
         }
         let ts = parse_ts(v["timestamp"].as_str().unwrap_or(""));
@@ -2239,6 +2003,8 @@ fn scan_calls(path: &Path) -> Calls {
                             _ => {
                                 a["result"] = json!(true);
                                 a["error"] = json!(b["is_error"] == true);
+                                // the person stopped it while it ran (Claude Code answers a stopped call as refused)
+                                a["stopped"] = json!(text.starts_with("The user doesn't want to proceed with this tool use"));
                                 a["ended"] = json!(ts);
                             }
                         }
@@ -2410,9 +2176,8 @@ fn computed_task(t: &str) -> Option<String> {
 // running / done / failed / stopped: what the notification says, else what the call's result says,
 // else whether the session's process reports its task as running (`listed`). While a process holds
 // the session (`held`: since when, 0 if not known), an agent whose file it wrote and whose turn has
-// not finished is still working: one step or one model call can take minutes. With no process
-// nothing is working, however recently the file was written (a crash or a reboot leaves fresh files
-// behind). `s`: its agent_summary.
+// not finished is still working: one step or one model call can take minutes. With no process, an
+// agent is running while its file was written in the last 120 s. `s`: its agent_summary.
 fn state_of(note: Option<&(String, String)>, result: Option<bool>, listed: bool, held: Option<u64>, path: &Path, s: &Value) -> &'static str {
     let ends_on_words = s["endsOnWords"] == true;
     if let Some((status, _)) = note {
@@ -2427,7 +2192,7 @@ fn state_of(note: Option<&(String, String)>, result: Option<bool>, listed: bool,
     }
     let working = match held {
         Some(since) => mtime_ms(path) >= since && s["finished"] != true,
-        None => false,
+        None => now().saturating_sub(mtime_ms(path)) < 120_000,
     };
     if listed || working {
         return "running";
@@ -2443,11 +2208,11 @@ pub struct LiveTasks {
     pub alive: bool,
 }
 
-// Since when a process has held the session open: a Claude Code process's session record (Personal's
-// or an account's; the host's own sessions have one too), else 0 when the host says its process is alive.
+// Since when a process has held the session open: a Claude Code process's ~/.claude/sessions
+// record (the host's own sessions have one too), else 0 when the host says its process is alive.
 fn held_since(id: &str, live: &LiveTasks) -> Option<u64> {
     if let Some(pid) = terminal_holder(id) {
-        let rec = sources::record_dirs().iter().find_map(|d| fs::read(d.join(format!("{pid}.json"))).ok())
+        let rec = fs::read(home().join(format!(".claude/sessions/{pid}.json"))).ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
         return Some(rec.and_then(|v| v["startedAt"].as_u64()).unwrap_or(0));
     }
@@ -2607,6 +2372,7 @@ fn read_agents(path: &Path, live: &LiveTasks) -> Value {
         let state = if m["stoppedByUser"] == true { "stopped" } else {
             state_of(note(&task).or(told.as_ref()), result, listed(&task, &call), held, &file, &s)
         };
+        let state = if state == "failed" && c.is_some_and(|c| c["stopped"] == true) { "stopped" } else { state };
         by_call.insert(call.clone(), id.clone());
         agents.push(json!({"agent": id, "call": call, "parent": m["parentAgentId"], "depth": m["spawnDepth"],
             "type": m["agentType"], "description": m["description"], "name": m["name"],
@@ -2630,10 +2396,12 @@ fn read_agents(path: &Path, live: &LiveTasks) -> Value {
         let record: Value = fs::read(dir.join("workflows").join(format!("{run_name}.json"))).ok()
             .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
         let script = record["script"].as_str().or(launched["script"].as_str()).unwrap_or("").to_string();
-        // a running inline script has no record yet: its meta's name, which the record will carry as workflowName
         let name = record["workflowName"].as_str().or(launched["name"].as_str()).map(str::to_string)
-            .or_else(|| quoted_after(script.find("meta").map_or("", |i| &script[i..]), "name"))
-            .unwrap_or_else(|| run_name.clone());
+            .or_else(|| after(&script, "name:").map(|t| {
+                let t = t.trim_start();
+                let q = t.chars().next().unwrap_or('\'');
+                t[q.len_utf8()..].split(q).next().unwrap_or("").to_string()
+            })).unwrap_or_else(|| run_name.clone());
         // its agents, as the journal tells them: started with a label and phase, then a result
         let mut members: Vec<Value> = Vec::new();
         let journal = run.join("journal.jsonl");
@@ -2659,8 +2427,9 @@ fn read_agents(path: &Path, live: &LiveTasks) -> Value {
             None => match note(&task) {
                 Some(n) => if n.0 == "completed" { "done" } else if n.0 == "failed" { "failed" } else { "stopped" },
                 None if listed(&task, &call) => "running",
-                // held: running if that process wrote it; with no process, stopped however fresh its files
+                // held: running if that process wrote it; else written in the last 10 minutes
                 None if held.is_some_and(|since| latest >= since) => "running",
+                None if held.is_none() && now().saturating_sub(latest) < 600_000 => "running",
                 None => "stopped",
             },
         };
@@ -2808,44 +2577,6 @@ pub fn agent_digest(path: &Path, agent: &str) -> Value {
 mod tests {
     use super::*;
 
-    // A Workflow step reads as what the workflow does, not as its script's first line (issue tacit#136).
-    #[test]
-    fn workflow_step_says_what_it_does() {
-        let script = "export const meta = {\n  name: 'review-changes',\n  description: 'Review changed files across dimensions',\n}\nphase('Review')";
-        let it = tool_item("Workflow", &json!({"script": script}), 0);
-        assert_eq!(it["summary"], "Review changed files across dimensions");
-        let it = tool_item("Workflow", &json!({"script": "export const meta = { name: \"only-a-name\" }"}), 0);
-        assert_eq!(it["summary"], "only-a-name");
-        let it = tool_item("Workflow", &json!({"name": "nightly-audit", "args": {"x": 1}}), 0);
-        assert_eq!(it["summary"], "nightly-audit");
-        let it = tool_item("Workflow", &json!({"script": "phase('x')"}), 0);
-        assert_eq!(it["summary"], "A workflow");
-        // a key named like the one wanted but longer is not it
-        let it = tool_item("Workflow", &json!({"script": "const meta = { filename: 'x.js', name: 'real' }"}), 0);
-        assert_eq!(it["summary"], "real");
-    }
-
-    // Codex's shell_command with a command of several lines shows its first, as Bash does: it fell to the unknown
-    // tool's rule, which takes no value of several lines.
-    #[test]
-    fn a_codex_shell_command_of_several_lines_shows_its_first() {
-        let it = tool_item("shell_command", &json!({"command": "python - <<'EOF'\nprint(1)\nEOF", "workdir": "/w"}), 0);
-        assert_eq!(it["summary"], "python - <<'EOF'");
-        let it = tool_item("shell", &json!({"command": ["bash", "-lc", "ls"]}), 0);
-        assert_eq!(it["summary"], "bash -lc ls");
-    }
-
-    // An unknown tool never shows a line of code as its summary: a naming field first, else a one-line value.
-    #[test]
-    fn unknown_tool_skips_code() {
-        let it = tool_item("SomeTool", &json!({"script": "line one\nline two", "title": "Make the thing"}), 0);
-        assert_eq!(it["summary"], "Make the thing");
-        let it = tool_item("SomeTool", &json!({"script": "line one\nline two", "target": "staging"}), 0);
-        assert_eq!(it["summary"], "", "a field that is not listed is not guessed at");
-        let it = tool_item("SomeTool", &json!({"script": "line one\nline two"}), 0);
-        assert_eq!(it["summary"], "");
-    }
-
     fn scratch(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("agent-host-test-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
@@ -2929,64 +2660,6 @@ mod tests {
         let _ = fs::remove_dir_all(&cache);
     }
 
-    // A timestamp of whole seconds with no zone, 19 characters, read past its end: the panic, inside refresh, poisoned
-    // the history lock for every client.
-    #[test]
-    fn a_timestamp_of_whole_seconds_is_read() {
-        assert_eq!(parse_ts("2026-11-12T10:00:00"), parse_ts("2026-11-12T10:00:00.000Z"));
-        assert_eq!(parse_ts("2026-11-12T10:00:00.250Z") - parse_ts("2026-11-12T10:00:00Z"), 250);
-        assert_eq!(parse_ts("2026-11-12"), 0);
-    }
-
-    // A first message whose first block is injected context (an IDE's open file, a system reminder) still gives the
-    // row its prompt: only the first text block was looked at.
-    #[test]
-    fn the_prompt_is_found_past_injected_context() {
-        let mut e = Entry::new(Path::new("/x/eeee-5.jsonl"), "claude");
-        let line = json!({"parentUuid": null, "type": "user", "cwd": "/w", "timestamp": "2026-11-12T10:00:00.000Z",
-                          "message": {"role": "user", "content": [
-                              {"type": "text", "text": "<ide_opened_file>The user opened /w/login.rs</ide_opened_file>"},
-                              {"type": "text", "text": "<system-reminder>\nmind the tests\n</system-reminder>"},
-                              {"type": "text", "text": "fix the login bug"}]}});
-        claude_meta(&mut e, line.to_string().as_bytes(), &mut Vec::new());
-        assert_eq!(e.prompt, "fix the login bug");
-    }
-
-    // A folder removed, or made a repository, while the host runs shows on its row within a minute: the row's place
-    // was worked out once, and repo_root kept every answer for good.
-    #[test]
-    fn a_rows_folder_is_looked_at_again() {
-        let dir = scratch("placed");
-        let (wt, plain) = (dir.join("wt"), dir.join("plain"));
-        let git = |d: &Path| {
-            fs::create_dir_all(d.join(".git")).unwrap();
-            fs::write(d.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        };
-        git(&wt);
-        fs::create_dir_all(&plain).unwrap();
-        let placed = |cwd: &Path| {
-            let mut e = Entry::new(&dir.join("dddd-4.jsonl"), "claude");
-            e.id = "dddd-4".into();
-            e.cwd = cwd.to_string_lossy().into_owned();
-            e.placed();
-            e
-        };
-        let (mut gone, mut made) = (placed(&wt), placed(&plain));
-        assert!(gone.place.as_ref().is_some_and(|p| p.local && !p.root.is_empty()));
-        assert!(made.place.as_ref().is_some_and(|p| p.root.is_empty()));
-        fs::remove_dir_all(&wt).unwrap();
-        git(&plain);
-        for e in [&mut gone, &mut made] {
-            e.placed();
-            e.place.as_mut().unwrap().at -= PLACE_AGE;
-            e.placed();
-        }
-        let p = gone.place.as_ref().unwrap();
-        assert_eq!((p.local, p.root.as_str(), p.resume.as_str()), (false, "", "claude --resume dddd-4"));
-        assert_eq!(made.place.as_ref().unwrap().root, plain.to_string_lossy());
-        let _ = fs::remove_dir_all(dir);
-    }
-
     #[test]
     fn rows_by_protocol() {
         let dir = scratch("rows");
@@ -3062,6 +2735,54 @@ mod tests {
         assert_eq!(a.iter().find(|x| x["agent"] == "eee").unwrap()["state"], json!("stopped"));
     }
 
+    // Claude Code also keeps copies of what it sent the model (api-request-blob lines, no timestamp); one written
+    // after a call's result repeats the call, and must not wipe the result: a stopped agent read as running.
+    #[test]
+    fn request_copy_keeps_the_result() {
+        let dir = scratch("reqblob");
+        let main = dir.join("req-blob-test.jsonl");
+        let sub = dir.join("req-blob-test/subagents");
+        fs::create_dir_all(&sub).unwrap();
+        let ts = "2026-11-17T06:00:00.000Z";
+        let call = json!([{"type": "tool_use", "id": "toolu_f", "name": "Agent", "input": {"description": "fff", "run_in_background": false}}]);
+        let lines = [
+            json!({"type": "assistant", "timestamp": ts, "message": {"role": "assistant", "content": call}}).to_string(),
+            json!({"type": "user", "timestamp": ts, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_f",
+                "content": "Agent failed", "is_error": true}]}}).to_string(),
+            json!({"type": "api-request-blob", "sessionId": "s", "hash": "h", "message": {"role": "assistant", "content": call}}).to_string(),
+        ];
+        fs::write(&main, lines.join("\n") + "\n").unwrap();
+        fs::write(sub.join("agent-fff.meta.json"), json!({"agentType": "general-purpose", "toolUseId": "toolu_f"}).to_string()).unwrap();
+        let step = json!([{"type": "tool_use", "id": "s1", "name": "Bash", "input": {"command": "sleep 3000"}}]);
+        fs::write(sub.join("agent-fff.jsonl"), json!({"type": "assistant", "timestamp": ts, "message": {"model": "m", "content": step}}).to_string() + "\n").unwrap();
+        let v = agents_live(&main, &LiveTasks { running: HashSet::new(), alive: true });
+        let a = v["agents"].as_array().unwrap();
+        assert_eq!(a.iter().find(|x| x["agent"] == "fff").unwrap()["state"], json!("failed"));
+    }
+
+    // A foreground agent the person stopped while it ran: its call is answered as refused, an error, and it reads as stopped.
+    #[test]
+    fn interrupted_agent_reads_stopped() {
+        let dir = scratch("interrupted");
+        let main = dir.join("interrupted-test.jsonl");
+        let sub = dir.join("interrupted-test/subagents");
+        fs::create_dir_all(&sub).unwrap();
+        let ts = "2026-11-17T06:00:00.000Z";
+        let lines = [
+            json!({"type": "assistant", "timestamp": ts, "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_g",
+                "name": "Agent", "input": {"description": "ggg", "run_in_background": false}}]}}).to_string(),
+            json!({"type": "user", "timestamp": ts, "toolDenialKind": "user-rejected", "message": {"role": "user", "content": [{"type": "tool_result",
+                "tool_use_id": "toolu_g", "content": "The user doesn't want to proceed with this tool use. The tool use was rejected.", "is_error": true}]}}).to_string(),
+        ];
+        fs::write(&main, lines.join("\n") + "\n").unwrap();
+        fs::write(sub.join("agent-ggg.meta.json"), json!({"agentType": "general-purpose", "toolUseId": "toolu_g"}).to_string()).unwrap();
+        let said = json!({"type": "user", "timestamp": ts, "message": {"content": [{"type": "text", "text": "[Request interrupted by user]"}]}});
+        fs::write(sub.join("agent-ggg.jsonl"), said.to_string() + "\n").unwrap();
+        let v = agents_live(&main, &LiveTasks { running: HashSet::new(), alive: true });
+        let a = v["agents"].as_array().unwrap();
+        assert_eq!(a.iter().find(|x| x["agent"] == "ggg").unwrap()["state"], json!("stopped"));
+    }
+
     #[test]
     fn agent_states_from_live_tasks() {
         let dir = scratch("live");
@@ -3108,7 +2829,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // An agent's own background agent, in the middle of a step written just now in a live session: its parent's
+    // An agent's own background agent, in the middle of a step written just now: its parent's
     // "launched" result is not its end, so it is running; the parent's task notification ends it.
     // An agent's foreground agent ends on its result.
     #[test]
@@ -3133,7 +2854,7 @@ mod tests {
             fs::write(sub.join(format!("agent-{aid}.meta.json")), json!({"toolUseId": c, "parentAgentId": "ppp", "spawnDepth": 2}).to_string()).unwrap();
             fs::write(sub.join(format!("agent-{aid}.jsonl")), step.clone() + "\n").unwrap();
         }
-        let of = |id: &str| agents_live(&main, &LiveTasks { running: HashSet::new(), alive: true })["agents"].as_array().unwrap().iter().find(|x| x["agent"] == id).unwrap().clone();
+        let of = |id: &str| agents(&main)["agents"].as_array().unwrap().iter().find(|x| x["agent"] == id).unwrap().clone();
         let n = of("nnn");
         assert_eq!((n["state"].clone(), n["last"]["desc"].clone()), (json!("running"), json!("Building")), "launched, not ended");
         assert_eq!(of("fff")["state"], json!("done"), "foreground: its result");
@@ -3233,264 +2954,5 @@ mod tests {
         assert!(!is_narration(""));
         assert!(!is_narration("not base64 at all!"));
         assert!(!is_narration(&b64(&[0x12, 0x40, 0x01])));   // a length past the end
-    }
-
-    // A long result keeps its end, where a failing build says why, and a line says what is left out.
-    #[test]
-    fn long_result_keeps_head_and_tail() {
-        let long = format!("{}{}", "w".repeat(3000), "error: build failed");
-        let mut items = Vec::new();
-        attach(&mut items, &HashMap::new(), "t1", &json!(long), true, false);
-        let r = items[0]["result"].as_str().unwrap();
-        assert!(r.starts_with("www") && r.ends_with("error: build failed"), "{r}");
-        assert!(r.contains("… 2619 characters left out …"), "{r}");
-        assert!(r.chars().count() < 460);
-        assert_eq!(clip_result("short ünï", 400), "short ünï");
-        let multi = "é".repeat(1000);
-        assert!(clip_result(&multi, 400).ends_with('é'));
-    }
-
-    // A Codex command that exits non-zero is an error, in both output shapes a rollout holds.
-    #[test]
-    fn codex_exit_status_is_an_error() {
-        let rows = |out: Value| {
-            let mut items = Vec::new();
-            let mut calls = HashMap::new();
-            let call = json!({"type": "response_item", "payload": {"type": "function_call", "name": "shell", "call_id": "c1",
-                "arguments": json!({"command": ["bash", "-lc", "cargo test"]}).to_string()}});
-            let done = json!({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1", "output": out}});
-            codex_item(&call, &mut items, &mut calls, false);
-            codex_item(&done, &mut items, &mut calls, false);
-            assert_eq!(items.len(), 1, "{items:?}");
-            items[0]["error"].clone()
-        };
-        assert_eq!(rows(json!("Exit code: 1\nWall time: 0.2 seconds\nOutput:\nboom")), json!(true));
-        assert_eq!(rows(json!("Exit code: 0\nWall time: 0.2 seconds\nOutput:\nok")), json!(false));
-        assert_eq!(rows(json!(r#"{"output":"boom","metadata":{"exit_code":2,"duration_seconds":0.1}}"#)), json!(true));
-        assert_eq!(rows(json!(r#"{"output":"ok","metadata":{"exit_code":0,"duration_seconds":0.1}}"#)), json!(false));
-        assert_eq!(rows(json!("plain text, no status")), json!(false));
-        // exec_command's, a patch Codex could not apply, one that could not start, one the person stopped (codex-cli's
-        // rollouts on this machine)
-        assert_eq!(rows(json!("Chunk ID: 4f2a1c\nWall time: 1.0021 seconds\nProcess exited with code 1\nOriginal token count: 12\nOutput:\nboom")), json!(true));
-        assert_eq!(rows(json!("Chunk ID: 4f2a1c\nWall time: 1.0021 seconds\nProcess exited with code 0\nOutput:\nok")), json!(false));
-        assert_eq!(rows(json!("apply_patch verification failed: Failed to find expected lines in /w/a.rs:\nfn a() {}")), json!(true));
-        assert_eq!(rows(json!("execution error: Io(Error { kind: InvalidInput, message: \"nul byte found in provided data\" })")), json!(true));
-        assert_eq!(rows(json!("aborted by user after 10.8s")), json!(true));
-        assert_eq!(rows(json!("Wall time: 12.2 seconds\naborted by user")), json!(true));
-        // only Codex's own lines are read: the output's words are not a status
-        assert_eq!(rows(json!("Exit code: 0\nWall time: 0.2 seconds\nOutput:\nExit code: 3\naborted by user")), json!(false));
-        assert_eq!(rows(json!("Plan updated\naborted by user")), json!(false));
-    }
-
-    // A tool with no listed key has no detail: the first string of its input is an id as often as words.
-    #[test]
-    fn unknown_tool_has_no_guessed_summary() {
-        let t = tool_item("mcp__omnicord__send_message", &json!({"channel_id": "1234567890", "content": "hi"}), 0);
-        assert_eq!(t["summary"], json!(""));
-        let t = tool_item("TaskStop", &json!({"task_id": "b7x2k9"}), 0);
-        assert_eq!(t["summary"], json!(""));
-        let t = tool_item("mcp__x__fetch", &json!({"id": "7", "url": "https://example.com"}), 0);
-        assert_eq!(t["summary"], json!("https://example.com"));
-    }
-
-    // A large write or edit is cut to whole lines, with no "…" on the last, and says how many lines it lost.
-    #[test]
-    fn large_edit_says_what_was_cut() {
-        let body: String = (0..400).map(|i| format!("line number {i} of the file\n")).collect();
-        let t = tool_item("Write", &json!({"file_path": "/tmp/f.rs", "content": body}), 0);
-        let new = t["new"].as_str().unwrap();
-        assert!(!new.contains('…') && new.lines().all(|l| l.starts_with("line number ") && l.ends_with(" of the file")), "{new}");
-        assert_eq!(t["cut"].as_u64().unwrap() as usize + new.lines().count(), 400);
-        assert_eq!(t["stat"], json!("+400"));
-        assert!(t.get("old").is_none());
-        let t = tool_item("Edit", &json!({"file_path": "/tmp/f.rs", "old_string": "a\nb", "new_string": "a\nc"}), 0);
-        assert_eq!((t["old"].clone(), t["new"].clone(), t.get("cut").is_none()), (json!("a\nb"), json!("a\nc"), true));
-        let one = tool_item("Write", &json!({"file_path": "/tmp/m.js", "content": "x".repeat(5000)}), 0);
-        assert_eq!((one["new"].as_str().unwrap().len(), one["cut"].clone()), (3000, json!(1)));
-    }
-
-    // Lines that start with "--" or "++" in an edit are lines of the edit, not the diff's file header.
-    #[test]
-    fn dashed_lines_are_counted() {
-        let patch = "*** Begin Patch\n*** Update File: q.sql\n@@\n-- old comment\n+++i;\n context\n-x\n*** End Patch";
-        let f = patch_files(patch);
-        assert_eq!((f[0].1, f[0].2), (1, 2));
-        let mut items = Vec::new();
-        let mut calls = HashMap::new();
-        let v2 = json!({"payload": {"item": {"type": "FileChange", "status": "completed",
-            "changes": {"q.sql": {"type": "update", "unified_diff": "--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1,2 @@\n--- old comment\n+++i;\n context\n"}}}}});
-        codex_v2_item(&v2, &mut items, &mut calls);
-        let t = &items[0];
-        assert_eq!(t["patch"].as_str().unwrap(), "*** Update File: q.sql\n@@ -1,2 +1,2 @@\n--- old comment\n+++i;\n context\n");
-        assert_eq!(t["stat"], json!("+1 −1"));
-    }
-
-    // The changes record leaves out edits that were refused or failed, also when the refusal is read
-    // on a later call than the edit.
-    #[test]
-    fn refused_edits_are_not_changes() {
-        let dir = scratch("refused");
-        let file = dir.join("refused-test.jsonl");
-        let ts = "2026-10-25T00:00:00.000Z";
-        let call = |id: &str, name: &str, input: Value| json!({"type": "assistant", "timestamp": ts,
-            "message": {"content": [{"type": "tool_use", "id": id, "name": name, "input": input}]}}).to_string();
-        let result = |id: &str, bad: bool| json!({"type": "user", "timestamp": ts,
-            "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "x", "is_error": bad}]}}).to_string();
-        let edit = |f: &str| json!({"file_path": f, "old_string": "a", "new_string": "b\nc"});
-        let mut lines = vec![
-            call("e1", "Edit", edit("/x/kept.toml")), result("e1", false),
-            call("e2", "Edit", edit("/x/denied.toml")), result("e2", true),
-            call("e3", "Edit", edit("/x/kept.toml")), result("e3", true),
-            call("w1", "Write", json!({"file_path": "/x/new.txt", "content": "one\ntwo"})),
-        ];
-        fs::write(&file, lines.join("\n") + "\n").unwrap();
-        let got = changes(&file, "claude", None);
-        let names: Vec<&str> = got["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
-        assert!(names.contains(&"/x/kept.toml") && names.contains(&"/x/new.txt") && !names.contains(&"/x/denied.toml"), "{names:?}");
-        let kept = got["files"].as_array().unwrap().iter().find(|f| f["path"] == "/x/kept.toml").unwrap().clone();
-        assert_eq!((kept["add"].clone(), kept["del"].clone(), kept["edits"].clone()), (json!(2), json!(1), json!(1)));
-        // the Write was counted when it was pending; its denial arrives on the next read
-        lines.clear();
-        lines.push(result("w1", true));
-        let mut f = fs::OpenOptions::new().append(true).open(&file).unwrap();
-        std::io::Write::write_all(&mut f, (lines.join("\n") + "\n").as_bytes()).unwrap();
-        let got = changes(&file, "claude", None);
-        let names: Vec<&str> = got["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
-        assert_eq!(names, vec!["/x/kept.toml"]);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    // A Write over a file that was there (Claude Code's result: "has been updated successfully") is an edit of it, in
-    // its item (the activity line's kind) and in the changes record, not a file made; also when its result is read on a
-    // later call than the Write. One that made its file is a new file as before.
-    #[test]
-    fn a_write_over_a_file_that_was_there_is_an_edit() {
-        let dir = scratch("overwrite");
-        let file = dir.join("overwrite-test.jsonl");
-        let ts = "2026-10-25T00:00:00.000Z";
-        let call = |id: &str, p: &str| json!({"type": "assistant", "timestamp": ts,
-            "message": {"content": [{"type": "tool_use", "id": id, "name": "Write", "input": {"file_path": p, "content": "one\ntwo"}}]}}).to_string();
-        let result = |id: &str, text: String| json!({"type": "user", "timestamp": ts,
-            "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": text}]}}).to_string();
-        let made = |p: &str| format!("File created successfully at: {p} (file state is current in your context — no need to Read it back)");
-        let updated = |p: &str| format!("The file {p} has been updated successfully. (file state is current in your context — no need to Read it back)");
-        let paths: Vec<String> = ["new.txt", "config.json", "README.md"].iter().map(|n| dir.join(n).to_string_lossy().into_owned()).collect();
-        for p in &paths {
-            fs::write(p, "one\ntwo").unwrap(); // a made file is listed while it is there
-        }
-        let (new, old, later) = (paths[0].as_str(), paths[1].as_str(), paths[2].as_str());
-        let lines = [call("w1", new), result("w1", made(new)), call("w2", old), result("w2", updated(old)), call("w3", later)];
-        fs::write(&file, lines.join("\n") + "\n").unwrap();
-        let (items, _) = transcript_from(&file, "claude", 0, false);
-        let kinds: Vec<&str> = items.iter().filter_map(|i| i["files"][0]["kind"].as_str()).collect();
-        assert_eq!(kinds, ["write", "edit", "write"]);
-        let created = |got: &Value| -> Vec<(String, bool)> {
-            got["files"].as_array().unwrap().iter().map(|f| (f["path"].as_str().unwrap().to_string(), f["created"] == true)).collect()
-        };
-        let got = changes(&file, "claude", None);
-        assert_eq!(created(&got), [(new.into(), true), (old.into(), false), (later.into(), true)]);
-        // the third Write's result, on the next read: it updated a file that was there
-        let mut f = fs::OpenOptions::new().append(true).open(&file).unwrap();
-        std::io::Write::write_all(&mut f, (result("w3", updated(later)) + "\n").as_bytes()).unwrap();
-        let got = changes(&file, "claude", None);
-        assert_eq!(created(&got), [(new.into(), true), (old.into(), false), (later.into(), false)]);
-        let made: Vec<&str> = got["made"].as_array().unwrap().iter().filter_map(|m| m["path"].as_str()).collect();
-        assert_eq!(made, [new]);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    // A session's row counts an edit once its result is read, and not when it was refused or failed, as the Review
-    // panel does: the index counted each edit at its call, so a refused one stayed on the row as a changed file.
-    #[test]
-    fn a_rows_changes_leave_out_refused_edits() {
-        let dir = scratch("rowrefused");
-        let append = |f: &Path, line: String| {
-            let mut f = fs::OpenOptions::new().append(true).create(true).open(f).unwrap();
-            std::io::Write::write_all(&mut f, (line + "\n").as_bytes()).unwrap();
-        };
-        // Claude Code's lines, in its own key order
-        let file = dir.join("row-refused.jsonl");
-        let line = |kind: &str, block: Value| format!(r#"{{"parentUuid":null,"isSidechain":false,"type":"{kind}","message":{{"role":"{kind}","content":[{block}]}},"timestamp":"2026-10-25T00:00:00.000Z"}}"#);
-        let call = |id: &str, name: &str, input: Value| line("assistant", json!({"type": "tool_use", "id": id, "name": name, "input": input}));
-        let result = |id: &str, bad: bool| line("user", json!({"tool_use_id": id, "type": "tool_result", "content": "x", "is_error": bad}));
-        let edit = |f: &str| json!({"file_path": f, "old_string": "a", "new_string": "b\nc"});
-        for l in [call("e1", "Edit", edit("/x/kept.toml")), result("e1", false), call("e2", "Edit", edit("/x/denied.toml")), result("e2", true),
-                  call("w1", "Write", json!({"file_path": "/x/new.txt", "content": "one\ntwo"}))] {
-            append(&file, l);
-        }
-        let mut e = Entry::new(&file, "claude");
-        scan(&mut e);
-        assert_eq!((e.seen.clone(), e.add, e.del), (vec!["/x/kept.toml".to_string()], 2, 1));
-        // the Write's refusal comes with a later read, after the index was saved and read back
-        let mut e = Entry::restored(&e.saved()).unwrap();
-        append(&file, result("w1", true));
-        scan(&mut e);
-        assert_eq!((e.seen.clone(), e.add, e.del, e.open.len()), (vec!["/x/kept.toml".to_string()], 2, 1, 0));
-        // a Codex rollout without item events: a patch Codex could not apply, then one it applied
-        let file = dir.join("rollout-2026-10-25T00-00-00-019a0000-0000-7000-8000-00000000d001.jsonl");
-        let item = |payload: Value| format!(r#"{{"timestamp":"2026-10-25T00:00:00.000Z","type":"response_item","payload":{payload}}}"#);
-        let patch = |id: &str, body: &str| item(json!({"type": "custom_tool_call", "name": "apply_patch", "call_id": id,
-                                                        "input": format!("*** Begin Patch\n{body}\n*** End Patch")}));
-        let out = |id: &str, text: &str| item(json!({"type": "custom_tool_call_output", "call_id": id, "output": text}));
-        for l in [patch("p1", "*** Update File: /w/a.rs\n@@\n-old\n+new"), out("p1", "apply_patch verification failed: Failed to find expected lines in /w/a.rs:\nold"),
-                  patch("p2", "*** Add File: /w/b.rs\n+fn b() {}"),
-                  out("p2", r#"{"output":"Success. Updated the following files:\nA /w/b.rs\n","metadata":{"exit_code":0,"duration_seconds":0.0}}"#)] {
-            append(&file, l);
-        }
-        let mut e = Entry::new(&file, "codex");
-        scan(&mut e);
-        assert_eq!((e.seen.clone(), e.add, e.del), (vec!["/w/b.rs".to_string()], 1, 0));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    // With no process holding the session (a crash, a reboot, the host stopped), a workflow or an agent whose
-    // files were written a moment ago is stopped, not running.
-    #[test]
-    fn nothing_runs_without_a_process() {
-        let dir = scratch("noproc");
-        let main = dir.join("no-process-test.jsonl");
-        let sub = dir.join("no-process-test/subagents");
-        let run = sub.join("workflows/run1");
-        fs::create_dir_all(&run).unwrap();
-        let ts = "2026-10-25T00:00:00.000Z";
-        let step = json!([{"type": "tool_use", "id": "s1", "name": "Bash", "input": {"command": "sleep 3000"}}]);
-        let line = json!({"type": "assistant", "timestamp": ts, "message": {"model": "m", "content": step}}).to_string() + "\n";
-        fs::write(&main, "").unwrap();
-        fs::write(sub.join("agent-fff.jsonl"), &line).unwrap();
-        fs::write(sub.join("agent-fff.meta.json"), json!({"agentType": "general-purpose", "toolUseId": "toolu_f"}).to_string()).unwrap();
-        fs::write(run.join("journal.jsonl"), json!({"type": "started", "agentId": "ggg", "label": "g"}).to_string() + "\n").unwrap();
-        fs::write(run.join("agent-ggg.jsonl"), &line).unwrap();
-        let v = agents_live(&main, &LiveTasks::default());
-        assert_eq!(v["agents"][0]["state"], json!("stopped"));
-        assert_eq!((v["workflows"][0]["state"].clone(), v["workflows"][0]["agents"][0]["state"].clone()), (json!("stopped"), json!("stopped")));
-        let v = agents_live(&main, &LiveTasks { running: HashSet::new(), alive: true });
-        assert_eq!(v["agents"][0]["state"], json!("running"), "the host's process is alive");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    // A running workflow launched with an inline script (no record yet, no saved name) is named by its meta's
-    // `name`, as its tool row reads it: not by a longer key that ends in name or a comment, and a script ending in
-    // `name:` is no panic.
-    #[test]
-    fn a_running_inline_workflow_is_named_by_its_meta() {
-        let dir = scratch("flowname");
-        let main = dir.join("flow-name-test.jsonl");
-        let runs = dir.join("flow-name-test/subagents/workflows");
-        let ts = "2026-11-13T00:00:00.000Z";
-        let mut lines = Vec::new();
-        for (call, run, script) in [("toolu_w1", "wf_1", "const meta = { filename: 'x.js', name: 'real' }\nphase('a')"),
-                                    ("toolu_w2", "wf_2", "// its name: below\nconst meta = { name: `second` }"),
-                                    ("toolu_w3", "wf_3", "phase('a') // name:")] {
-            fs::create_dir_all(runs.join(run)).unwrap();
-            lines.push(json!({"type": "assistant", "timestamp": ts, "message": {"content": [{"type": "tool_use", "id": call,
-                "name": "Workflow", "input": {"script": script}}]}}).to_string());
-            lines.push(json!({"type": "user", "timestamp": ts, "message": {"content": [{"type": "tool_result", "tool_use_id": call,
-                "content": format!("Workflow launched in the background.\nTask ID: t{run}\nTranscript dir: {}", runs.join(run).display())}]}}).to_string());
-        }
-        fs::write(&main, lines.join("\n") + "\n").unwrap();
-        let v = agents_live(&main, &LiveTasks::default());
-        let name = |run: &str| v["workflows"].as_array().unwrap().iter().find(|w| w["run"] == run).map_or(Value::Null, |w| w["name"].clone());
-        assert_eq!((name("wf_1"), name("wf_2"), name("wf_3")), (json!("real"), json!("second"), json!("wf_3")));
-        let _ = fs::remove_dir_all(&dir);
     }
 }
